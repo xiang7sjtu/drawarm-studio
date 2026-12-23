@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>笔画工坊 · DrawArm Studio</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">画</div>
+        <div>
+          <div class="brand-title">笔画工坊</div>
+          <div class="brand-subtitle">DrawArm Studio · 三舵机写字工作台</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="connection-state" id="connectionState">
+          <span class="status-dot" id="statusDot"></span>
+          <span id="statusText">机械臂未连接</span>
+        </div>
+        <button class="btn btn-secondary" id="firmwareBtn" type="button">
+          <i data-lucide="cpu"></i>
+          <span>首次准备</span>
+        </button>
+        <button class="btn btn-dark" id="connectBtn" type="button">
+          <i data-lucide="usb"></i>
+          <span>连接 USB 串口</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="panel left-panel">
+        <div class="panel-heading">
+          <div>
+            <div class="eyebrow">输入方式</div>
+            <h2>想画什么</h2>
+          </div>
+          <span class="tiny-badge">无需重刷固件</span>
+        </div>
+
+        <div class="mode-tabs" role="tablist" aria-label="输入方式">
+          <button class="mode-tab is-active" data-mode="draw" type="button">
+            <i data-lucide="pencil-line"></i>
+            <span>手绘</span>
+          </button>
+          <button class="mode-tab" data-mode="text" type="button">
+            <i data-lucide="type"></i>
+            <span>文字</span>
+          </button>
+          <button class="mode-tab" data-mode="ai" type="button">
+            <i data-lucide="sparkles"></i>
+            <span>AI 单线</span>
+          </button>
+        </div>
+
+        <section class="mode-panel is-active" data-mode-panel="draw">
+          <p class="helper-text">直接在中间画布按住拖动。每一笔都会被识别成独立笔画，并自动简化成机械臂轨迹。</p>
+          <div class="button-grid">
+            <button class="btn btn-secondary" id="undoBtn" type="button">
+              <i data-lucide="undo-2"></i>
+              <span>撤销一笔</span>
+            </button>
+            <button class="btn btn-secondary" id="clearBtn" type="button">
+              <i data-lucide="trash-2"></i>
+              <span>清空画布</span>
+            </button>
+          </div>
+          <button class="sample-button" id="sampleDaBtn" type="button">
+            <span class="sample-glyph">大</span>
+            <span>
+              <strong>载入单线示例</strong>
+              <small>带原路回描，三舵机可以直接试</small>
+            </span>
+            <i data-lucide="arrow-right"></i>
+          </button>
+          <div class="tip-box">
+            <i data-lucide="lightbulb"></i>
+            <span>当前没有独立抬笔电机：多笔之间会直连。尽量一笔画完，或在两笔之间安排回描路线。</span>
+          </div>
+        </section>
+
+        <section class="mode-panel" data-mode-panel="text">
+          <label class="field-label" for="textInput">输入 1–4 个汉字或短词</label>
+          <textarea id="textInput" class="text-input" rows="2" maxlength="6" placeholder="例如：大、十、口">大</textarea>
+          <button class="btn btn-primary btn-wide" id="textGenerateBtn" type="button">
+            <i data-lucide="scan-line"></i>
+            <span>生成文字轮廓轨迹</span>
+          </button>
+          <p class="helper-text compact">离线文字模式会沿字形外轮廓走线，得到“空心大字”。要单线骨架字，请用“AI 单线”或直接在画布上描一遍。</p>
+        </section>
+
+        <section class="mode-panel" data-mode-panel="ai">
+          <label class="field-label" for="aiPrompt">描述想生成的字形或图案</label>
+          <textarea id="aiPrompt" class="text-input" rows="3" placeholder="例如：用单线写一个“永”字，占满画布，笔画不要断开">用单线写一个“大”字，占满画布，按上横、撇、捺的顺序给出中心线轨迹</textarea>
+          <button class="btn btn-primary btn-wide" id="aiGenerateBtn" type="button">
+            <i data-lucide="sparkles"></i>
+            <span>让 AI 生成单线笔画</span>
+          </button>
+          <details class="settings-details">
+            <summary>模型接口设置（可选）</summary>
+            <label class="field-label" for="aiEndpoint">OpenAI 兼容接口地址</label>
+            <input id="aiEndpoint" class="text-input single" type="url" value="https://api.openai.com/v1" autocomplete="off">
+            <label class="field-label" for="aiModel">模型名</label>
+            <input id="aiModel" class="text-input single" type="text" value="gpt-4o-mini" autocomplete="off">
+            <label class="field-label" for="aiKey">API Key（只保存在当前页面内存）</label>
+            <input id="aiKey" class="text-input single" type="password" placeholder="sk-..." autocomplete="off">
+            <p class="helper-text compact">公开网站会由浏览器直接请求 HTTPS 的 OpenAI 兼容接口；本地 Ollama 的 <code>http://127.0.0.1:11434/v1</code> 仅在本机 <code>server.py</code> 模式可用。AI 结果会先画到画布上供你检查，不会直接驱动机械臂。</p>
+          </details>
+        </section>
+
+        <div class="stroke-summary">
+          <div class="summary-line">
+            <span>已识别笔画</span>
+            <strong id="strokeCount">0</strong>
+          </div>
+          <div class="summary-line">
+            <span>轨迹点数</span>
+            <strong id="pointCount">0</strong>
+          </div>
+          <div class="summary-line">
+            <span>预计动作时间</span>
+            <strong id="timeEstimate">0 秒</strong>
+          </div>
+        </div>
+      </aside>
+
+      <section class="stage-panel">
+        <div class="stage-toolbar">
+          <div class="stage-title">
+            <div class="eyebrow">工作画布</div>
+            <h1>在这里画，右边自动生成动作</h1>
+          </div>
+          <div class="canvas-options">
+            <label class="toggle-label">
+              <input type="checkbox" id="showConnectors" checked>
+              <span>显示无抬笔连接线</span>
+            </label>
+            <button class="icon-button" id="fitBtn" type="button" title="重新适配视图">
+              <i data-lucide="maximize-2"></i>
+            </button>
+          </div>
+        </div>
+
+        <div class="canvas-shell">
+          <div class="canvas-frame">
+            <canvas id="drawCanvas" width="900" height="900" aria-label="绘图画布"></canvas>
+            <div class="canvas-hint" id="canvasHint">
+              <div class="hint-icon"><i data-lucide="pen-tool"></i></div>
+              <strong>按住鼠标或手指开始画</strong>
+              <span>也可以载入左侧的“大”字示例</span>
+            </div>
+          </div>
+          <div class="canvas-legend">
+            <span><i class="legend-line ink"></i>笔迹</span>
+            <span><i class="legend-line connector"></i>多笔之间的直连段</span>
+            <span><i class="legend-dot"></i>每笔起点</span>
+          </div>
+        </div>
+      </section>
+
+      <aside class="panel right-panel">
+        <div class="panel-heading">
+          <div>
+            <div class="eyebrow">执行准备</div>
+            <h2>轨迹与机械臂映射</h2>
+          </div>
+          <button class="text-button" id="resetCalibBtn" type="button">恢复默认</button>
+        </div>
+
+        <section class="control-section">
+          <div class="section-title-row">
+            <h3>映射方式</h3>
+            <span class="tiny-badge teal">近似极坐标</span>
+          </div>
+          <p class="helper-text compact">横向画布位置 → 底座摆角；纵向位置 → 两只肩舵机同步伸缩。当前用于大字草图，不是精密逆运动学。新版固件已开放 SG90 全行程 0–180°。</p>
+
+          <label class="slider-row" for="charSize">
+            <span>整体字形大小（摆幅倍率）</span>
+            <output id="charSizeOut">200%</output>
+          </label>
+          <input type="range" id="charSize" min="50" max="300" step="5" value="200">
+
+          <label class="slider-row" for="baseSwing">
+            <span>底座左右摆幅</span>
+            <output id="baseSwingOut">±30°</output>
+          </label>
+          <input type="range" id="baseSwing" min="5" max="90" step="1" value="30">
+
+          <label class="slider-row" for="nearAngle">
+            <span>上端角度（双肩）</span>
+            <output id="nearAngleOut">75°</output>
+          </label>
+          <input type="range" id="nearAngle" min="0" max="180" step="1" value="75">
+
+          <label class="slider-row" for="farAngle">
+            <span>下端角度（双肩）</span>
+            <output id="farAngleOut">105°</output>
+          </label>
+          <input type="range" id="farAngle" min="0" max="180" step="1" value="105">
+
+          <label class="slider-row" for="speed">
+            <span>动作速度</span>
+            <output id="speedOut">55°/秒</output>
+          </label>
+          <input type="range" id="speed" min="25" max="110" step="5" value="55">
+
+          <label class="slider-row" for="stepSize">
+            <span>轨迹细分间距</span>
+            <output id="stepSizeOut">0.024</output>
+          </label>
+          <input type="range" id="stepSize" min="12" max="50" step="2" value="24">
+
+          <div class="direction-grid">
+            <label class="check-option">
+              <input type="checkbox" id="mirrorX">
+              <span>左右方向反转</span>
+            </label>
+            <label class="check-option">
+              <input type="checkbox" id="invertReach">
+              <span>远近方向反转</span>
+            </label>
+          </div>
+          <div class="warning-banner">
+            <i data-lucide="triangle-alert"></i>
+            <span>已开放 0–180° 全行程。默认 200% 已比旧版大很多；继续拉大前请先脱开连杆试方向，出现卡滞、嗡鸣或顶紧立即断电。</span>
+          </div>
+        </section>
+
+        <section class="control-section plan-section">
+          <div class="section-title-row">
+            <h3>生成的程序</h3>
+            <span class="tiny-badge" id="commandBadge">0 条指令</span>
+          </div>
+          <div class="plan-preview" id="planPreview">
+            <div class="empty-plan">画布有笔迹后，这里会自动出现串口动作摘要。</div>
+          </div>
+          <div class="warning-banner" id="connectorWarning" hidden>
+            <i data-lucide="triangle-alert"></i>
+            <span id="connectorWarningText"></span>
+          </div>
+        </section>
+
+        <section class="control-section execute-section">
+          <div class="progress-head">
+            <span id="progressLabel">尚未开始</span>
+            <strong id="progressPercent">0%</strong>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+          <div class="execute-buttons">
+            <button class="btn btn-primary btn-grow" id="playBtn" type="button">
+              <i data-lucide="play"></i>
+              <span>开始绘制</span>
+            </button>
+            <button class="btn btn-danger" id="stopBtn" type="button" disabled>
+              <i data-lucide="square"></i>
+              <span>急停</span>
+            </button>
+          </div>
+          <p class="serial-note" id="serialNote">用桌面版 Chrome 或 Edge 打开本网站，点右上角“连接 USB 串口”；USB 线连接的是当前电脑上的 Arduino。</p>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <dialog class="modal" id="firmwareDialog">
+    <div class="modal-head">
+      <div>
+        <div class="eyebrow">只需一次</div>
+        <h2>让 Arduino 成为通用轨迹执行器</h2>
+      </div>
+      <button class="icon-button" id="closeFirmwareBtn" type="button" aria-label="关闭">
+        <i data-lucide="x"></i>
+      </button>
+    </div>
+    <div class="modal-body">
+      <ol class="steps">
+        <li><strong>保持原来的三路接线不变：</strong>D9 底座、D10 肩舵机 1、D11 肩舵机 2；舵机仍由外部 5V 供电，并与 Uno 共地。</li>
+        <li>在 Arduino IDE 打开最新版 <code>output/ArmStream/ArmStream.ino</code>，选择 Uno 和 COM 口，点“上传箭头”。新版固件开放 0–180° 全行程，并会返回 <code>LIMITS</code> 握手。</li>
+        <li>上传完成后关闭 Arduino IDE（至少关闭串口监视器），回到本网页点“连接 USB 串口”。浏览器会接管同一个 USB COM 口。</li>
+        <li>以后无论写字、画画、改大小还是改速度，都只在本网页操作，不再上传 Arduino 程序。</li>
+      </ol>
+      <div class="protocol-box">
+        <div><span>固件串口</span><strong>115200 baud</strong></div>
+        <div><span>动作指令</span><code>M 底座 肩1 肩2 毫秒</code></div>
+        <div><span>可调范围</span><code>三只舵机均为 0–180° 全行程</code></div>
+      </div>
+      <p class="helper-text">如果浏览器没有“串口”权限或找不到设备，请确认使用的是 Chrome/Edge 桌面版，并通过本项目的本地服务器打开网页。</p>
+    </div>
+  </dialog>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
