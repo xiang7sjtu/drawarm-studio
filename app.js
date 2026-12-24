@@ -5,7 +5,7 @@ const HOME_POSE = { b: 90, s: 90, e: 90 };
 const SERVO_MIN = 0;
 const SERVO_MAX = 180;
 const DEFAULT_CALIB = {
-  baseCenter: 90,
+  // 每次按控制器上一次指令角度定位。
   charSize: 200,
   baseSwing: 30,
   nearAngle: 75,
@@ -22,6 +22,10 @@ const state = {
   calib: { ...DEFAULT_CALIB },
   plan: null,
   playing: false,
+  pose: null,
+  trace: null,
+  run: null,
+  lift: { s: 0, e: 0, tested: false, enabled: false },
   connected: false,
   showConnectors: true,
 };
@@ -91,8 +95,9 @@ function pointerToNormalized(event) {
 }
 
 function onPointerDown(event) {
-  if (state.playing || (event.pointerType === "mouse" && event.button !== 0)) return;
+  if (state.playing || state.generating || state.activeStroke || (event.pointerType === "mouse" && event.button !== 0)) return;
   event.preventDefault();
+  state.trace = null;
   canvas.setPointerCapture(event.pointerId);
   const p = pointerToNormalized(event);
   state.activeStroke = [{ ...p }];
@@ -175,25 +180,38 @@ function redrawCanvas() {
   ctx.strokeRect(pad, pad, CANVAS_SIZE - pad * 2, CANVAS_SIZE - pad * 2);
   ctx.restore();
 
-  // Connectors between separate strokes.
-  if (state.showConnectors && state.plan && state.strokes.length > 1) {
-    for (const connector of state.plan.connectors) {
-      drawPolyline([connector.from, connector.to], "#d65c2b", 3.2, [11, 9]);
+  const plan = state.plan;
+  if (plan && (state.showConnectors || state.trace)) {
+    for (const c of plan.connectors) {
+      drawPolyline([c.from, c.to], c.lift ? "#2867a8" : "#d65c2b", 4, [11, 9]);
     }
   }
-
-  // Committed strokes.
-  state.strokes.forEach((stroke) => {
-    drawPolyline(stroke, "#182c37", 7);
-    const first = stroke[0];
+  for (const stroke of state.strokes) {
+    drawPolyline(stroke, state.trace ? "#d4dde1" : "#182c37", 7);
+  }
+  const start = state.strokes[0]?.[0];
+  function dot(p, color, radius) {
     ctx.beginPath();
-    ctx.arc(first.x * CANVAS_SIZE, first.y * CANVAS_SIZE, 7.5, 0, Math.PI * 2);
-    ctx.fillStyle = "#d65c2b";
+    ctx.arc(p.x * CANVAS_SIZE, p.y * CANVAS_SIZE, radius, 0, Math.PI * 2);
+    ctx.fillStyle = color;
     ctx.fill();
     ctx.strokeStyle = "#fff";
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 3;
     ctx.stroke();
-  });
+  }
+  if (state.trace) {
+    const { plan: active, count } = state.trace;
+    let last = active.start;
+    for (let i = 0; i < count; i++) {
+      const cmd = active.commands[i];
+      if (cmd.kind === "draw" || cmd.kind === "connector") {
+        drawPolyline([last, cmd], cmd.kind === "draw" ? "#182c37" : "#d65c2b", 8);
+      }
+      last = cmd;
+    }
+    if (last) dot(last, last.air ? "#2867a8" : "#d65c2b", 15);
+  }
+  if (start) dot(start, "#167c71", 11);
 
   // Active stroke being drawn.
   if (state.activeStroke) {
@@ -273,150 +291,123 @@ function resampleStroke(points, maxSpacing) {
 // Coordinate mapping and robot plan generation
 // ---------------------------------------------------------------------------
 
-function mapPointToPose(point) {
-  const c = state.calib;
-  const nx = c.mirrorX ? 1 - point.x : point.x;
-  const ny = c.invertReach ? 1 - point.y : point.y;
-  const scale = c.charSize / 100;
-  const rawBase = c.baseCenter + (nx * 2 - 1) * c.baseSwing;
-  const rawShoulder = c.nearAngle + ny * (c.farAngle - c.nearAngle);
-  // 以 90° 中位为中心放大所有摆角，最终限制在 SG90 的 0–180° 全行程。
-  const base = clamp(90 + (rawBase - 90) * scale, SERVO_MIN, SERVO_MAX);
-  const shoulder = clamp(90 + (rawShoulder - 90) * scale, SERVO_MIN, SERVO_MAX);
-  const elbow = shoulder;
-  return {
-    // ArmStream 的 M 指令使用整数角度；先在这里取整，避免串口收到 69.6
-    // 这类小数后被旧版固件判成 ERR。
-    b: Math.round(base),
-    s: Math.round(shoulder),
-    e: Math.round(elbow),
-  };
+const axes = ["b", "s", "e"];
+function poseOf(p) { return { b: p.b, s: p.s, e: p.e }; }
+function samePose(a, b) { return axes.every(k => a[k] === b[k]); }
+function validPose(p) {
+  return axes.every(k => Number.isInteger(p[k]) && p[k] >= SERVO_MIN && p[k] <= SERVO_MAX);
 }
 
-function durationForMove(from, to, speedDegPerSec) {
-  const maxDelta = Math.max(
-    Math.abs(to.b - from.b),
-    Math.abs(to.s - from.s),
-    Math.abs(to.e - from.e),
-  );
-  if (maxDelta <= 0.01) return 45;
-  const raw = (maxDelta / speedDegPerSec) * 1000;
-  return clamp(Math.ceil(raw / 5) * 5, 45, 5000);
+function mapPointToPose(point, start = state.strokes[0]?.[0] || point, anchor = state.pose || HOME_POSE) {
+  const c = state.calib;
+  const scale = c.charSize / 100;
+  const dx = (point.x - start.x) * (c.mirrorX ? -1 : 1);
+  const dy = (point.y - start.y) * (c.invertReach ? -1 : 1);
+  const reach = Math.round(dy * (c.farAngle - c.nearAngle) * scale);
+  return { b: anchor.b + Math.round(dx * 2 * c.baseSwing * scale),
+    s: anchor.s + reach, e: anchor.e + reach };
+}
+
+function durationForMove(from, to, speed) {
+  const delta = Math.max(...axes.map(k => Math.abs(to[k] - from[k])));
+  return Math.max(45, Math.ceil(delta * 200 / speed) * 5);
 }
 
 function buildPlan() {
-  const commands = [];
-  const points = [];
-  const connectors = [];
-  let totalMs = 900;
-  let previousPose = { ...HOME_POSE };
-  let previousSource = null;
-
-  // Always begin from the known neutral pose.
-  commands.push({
-    b: HOME_POSE.b,
-    s: HOME_POSE.s,
-    e: HOME_POSE.e,
-    durationMs: 900,
-    kind: "home",
-    strokeIndex: -1,
-  });
-
-  state.strokes.forEach((stroke, strokeIndex) => {
-    const simplified = simplifyRDP(stroke, 0.0045);
-    const sampled = resampleStroke(simplified, state.calib.stepSize);
-
-    sampled.forEach((source, pointIndex) => {
-      const pose = mapPointToPose(source);
-      const durationMs = durationForMove(previousPose, pose, state.calib.speed);
-      const isStrokeStart = pointIndex === 0;
-      const isConnector = isStrokeStart && strokeIndex > 0;
-
-      if (isConnector && previousSource) {
-        connectors.push({
-          from: { ...previousSource },
-          to: { ...source },
-          strokeIndex,
-        });
+  const commands = [], connectors = [];
+  const anchor = poseOf(state.pose || HOME_POSE);
+  const start = state.strokes[0]?.[0];
+  const lift = state.lift;
+  const useLift = lift.enabled && lift.tested && Boolean(lift.s || lift.e);
+  const range = Object.fromEntries(axes.map(k => [k, [anchor[k], anchor[k]]]));
+  const plan = { commands, connectors, anchor, start, range, totalMs: 0, error: "", useLift };
+  if (!start) return plan;
+  let last = { ...start, ...anchor };
+  function append(p, kind, air = false) {
+    if (!validPose(p)) plan.error = "轨迹超出 0–180°，请缩小字形或调整方向。";
+    if (samePose(p, last)) {
+      if (kind === "draw" && last.kind === "draw") {
+        last.x = p.x;
+        last.y = p.y;
       }
-
-      commands.push({
-        ...pose,
-        durationMs,
-        kind: isStrokeStart ? "stroke-start" : "move",
-        strokeIndex,
-        isConnector,
-      });
-      points.push({
-        x: source.x,
-        y: source.y,
-        ...pose,
-        durationMs,
-        strokeIndex,
-        isStrokeStart,
-        isConnector,
-      });
-
-      previousPose = pose;
-      previousSource = source;
-    });
-  });
-
-  for (let i = 1; i < commands.length; i += 1) {
-    totalMs += commands[i].durationMs;
+      return;
+    }
+    for (const k of axes) {
+      range[k][0] = Math.min(range[k][0], p[k]);
+      range[k][1] = Math.max(range[k][1], p[k]);
+    }
+    const slow = kind === "lift" || kind === "lower";
+    const durationMs = Math.max(slow ? 320 : 45, durationForMove(last, p, slow ? 10 : state.calib.speed));
+    if (durationMs > 30000) plan.error = "单段移动超过 30 秒，请缩短笔画间距或调高速度。";
+    const cmd = { ...p, kind, durationMs, air };
+    commands.push(cmd);
+    plan.totalMs += durationMs;
+    last = cmd;
   }
+  const raised = p => ({ ...p, s: p.s + lift.s, e: p.e + lift.e });
+  for (const stroke of state.strokes) {
+    const samples = resampleStroke(simplifyRDP(stroke, 0.0045), state.calib.stepSize);
+    if (!samples.length) continue;
+    const first = { ...samples[0], ...mapPointToPose(samples[0], start, anchor) };
+    if (!samePose(last, first)) {
+      connectors.push({ from: last, to: first, lift: useLift });
+      if (useLift) {
+        append(raised(last), "lift", true);
+        append(raised(first), "travel", true);
+        append(first, "lower");
+      } else {
+        append(first, "connector");
+      }
+    }
+    for (const p of samples.slice(1)) {
+      append({ ...p, ...mapPointToPose(p, start, anchor) }, "draw");
+    }
+  }
+  if (!commands.some(p => p.kind === "draw")) plan.error = "笔迹小于舵机分辨率，请放大字形或增加摆幅。";
+  return plan;
+}
 
-  return {
-    commands,
-    points,
-    connectors,
-    totalMs,
-    strokeCount: state.strokes.length,
-    connectorCount: connectors.length,
-  };
+function describeRange(plan) {
+  return ["底座", "肩 1", "肩 2"].map((name, i) => {
+    const [a,b] = plan.range[axes[i]];
+    return name + " " + (a === b ? a : a + "–" + b) + "°";
+  }).join(" · ");
 }
 
 function updatePlanPreview() {
   const plan = state.plan;
-  const count = plan && plan.points.length > 0 ? plan.commands.length : 0;
-  dom.commandBadge.textContent = `${count} 条指令`;
+  const count = plan.commands.length, gaps = plan.connectors.length;
+  dom.commandBadge.textContent = count + " 条指令";
   dom.strokeCount.textContent = state.strokes.length;
-  dom.pointCount.textContent = plan ? plan.points.length : 0;
-  dom.timeEstimate.textContent = formatDuration(plan ? plan.totalMs : 0);
-
-  if (!plan || count === 0) {
-    dom.planPreview.innerHTML = '<div class="empty-plan">画布有笔迹后，这里会自动出现串口动作摘要。</div>';
-    dom.connectorWarning.hidden = true;
-    return;
-  }
-
-  const firstDraw = plan.commands[1];
-  const last = plan.commands[plan.commands.length - 1];
+  dom.pointCount.textContent = plan.start ? count + 1 : 0;
+  dom.timeEstimate.textContent = formatDuration(plan.totalMs);
+  dom.penCaption.classList.toggle("problem", !!plan.error);
+  dom.penCaption.textContent = plan.error || (!plan.start ? "请先画一笔或选择试笔示例" :
+    (state.pose ? "控制器指令范围" : "按中位估算") + " · " + describeRange(plan));
+  dom.connectorWarning.hidden = !gaps;
+  dom.connectorWarningText.textContent = plan.useLift ?
+    "有 " + gaps + " 段抬笔移位。请先确认整段都能离纸。" :
+    "笔尖贴纸时，" + gaps + " 段橙色连线也会写出来。可在左侧调试抬笔。";
+  dom.connectorLegend.textContent = plan.useLift ? "计划抬笔移位" : "会落墨的连线";
+  document.body.classList.toggle("lift-active", plan.useLift);
   const rows = [
-    ["字形缩放", `${state.calib.charSize}%`],
-    ["启动回中", `M 90 90 90 900`],
-    ["首段动作", firstDraw ? `M ${firstDraw.b} ${firstDraw.s} ${firstDraw.e} ${firstDraw.durationMs}` : "—"],
-    ["末段动作", last && plan.commands.length > 1 ? `M ${last.b} ${last.s} ${last.e} ${last.durationMs}` : "—"],
-    ["角度范围", `底座 ${Math.min(...plan.points.map((p) => p.b)).toFixed(1)}–${Math.max(...plan.points.map((p) => p.b)).toFixed(1)}°`],
-    ["双肩范围", `${Math.min(...plan.points.map((p) => p.s)).toFixed(1)}–${Math.max(...plan.points.map((p) => p.s)).toFixed(1)}°`],
+    ["起笔角度", axes.map(k => plan.anchor[k] + "°").join(" / ")],
+    ["字形缩放", state.calib.charSize + "%"],
+    ["笔画间移动", gaps ? (plan.useLift ? "抬笔 " : "贴纸 ") + gaps + " 次" : "无"],
+    ["结束动作", "停在末笔"],
   ];
-
-  dom.planPreview.innerHTML = rows
-    .map(([label, value]) => `<div class="plan-row"><span>${label}</span><strong>${value}</strong></div>`)
-    .join("");
-
-  if (plan.connectorCount > 0) {
-    dom.connectorWarning.hidden = false;
-    dom.connectorWarningText.textContent =
-      `检测到 ${plan.strokeCount} 条独立笔画。当前没有抬笔电机，笔画之间会出现 ${plan.connectorCount} 段橙色虚线直连，这些线也会实际画出来。`;
-  } else {
-    dom.connectorWarning.hidden = true;
-  }
+  dom.planPreview.innerHTML = plan.start ? rows.map(([label,value]) =>
+    '<div class="plan-row"><span>' + label + '</span><strong>' + value + '</strong></div>').join("") :
+    '<div class="empty-plan">画布上有笔迹后会显示动作摘要。</div>';
+  syncButtons();
 }
 
 function rebuildPlan() {
+  if (state.playing) return;
+  state.trace = null;
   state.plan = buildPlan();
   updatePlanPreview();
+  setProgress(0, 0, "尚未开始");
   redrawCanvas();
 }
 
@@ -598,7 +589,7 @@ const AI_SYSTEM_PROMPT = [
   'Schema: {"strokes":[[[x,y],[x,y],...],[[x,y],...]]}',
   "Coordinates are normalized from 0 to 1. x grows right; y grows down.",
   "Keep all coordinates within 0.06..0.94.",
-  "Each stroke is one continuous pen path. Use 2 to 16 strokes and roughly 8 to 120 points per stroke.",
+  "Prefer one continuous path. Retrace existing lines rather than draw extra connectors.",
   "For Chinese characters, approximate the standard simplified character with smooth center-line strokes, not hollow outlines.",
   "Put the whole drawing in the center and make it large.",
   "Prefer simple, legible geometry over decorative detail.",
@@ -659,7 +650,8 @@ async function requestAI() {
     return;
   }
 
-  dom.aiGenerateBtn.disabled = true;
+  state.generating = true;
+  syncButtons();
   const label = dom.aiGenerateBtn.querySelector("span");
   const oldLabel = label.textContent;
   label.textContent = "AI 生成中…";
@@ -688,7 +680,8 @@ async function requestAI() {
   } catch (error) {
     toast(`AI 生成失败：${error.message}`, "error", 5200);
   } finally {
-    dom.aiGenerateBtn.disabled = false;
+    state.generating = false;
+    syncButtons();
     label.textContent = oldLabel;
   }
 }
@@ -715,6 +708,12 @@ class ArmSerial {
   setState(connected, message = "") {
     this.connected = connected;
     state.connected = connected;
+    if (!connected) {
+      state.pose = null;
+      resetLift();
+      if (dom.runDialog.open) dom.runDialog.close("cancel");
+    }
+    if (state.plan && !state.playing) rebuildPlan();
     updateConnectionUI(connected, message);
   }
 
@@ -768,6 +767,11 @@ class ArmSerial {
       if (limits.length < 6 || limits[1] < SERVO_MAX || limits[3] < SERVO_MAX || limits[5] < SERVO_MAX) {
         throw new Error("Arduino 固件尚未开放 0–180° 全行程，请重新上传最新版 ArmStream.ino。");
       }
+      try {
+        state.pose = await this.queryPose();
+      } catch {
+        throw new Error("无法读取起笔角度。请在“首次准备”下载并上传 ArmStream 3。");
+      }
       this.setState(true, "已连接");
       return;
     } catch (error) {
@@ -780,12 +784,20 @@ class ArmSerial {
     }
   }
 
+  async queryPose() {
+    const { line } = await this.sendLine("Q", ["POSE"], 1800);
+    if (!/^POSE \d+ \d+ \d+$/.test(line)) throw new Error("角度回复不完整");
+    const [, b, s, e] = line.split(" ").map(Number);
+    if (!validPose({ b, s, e })) throw new Error("角度超限");
+    return { b, s, e };
+  }
+
   async readLoop() {
     let buffer = "";
     try {
       while (true) {
         const { value, done } = await this.reader.read();
-        if (done) break;
+        if (done) throw new Error("USB 已断开");
         buffer += this.decoder.decode(value, { stream: true });
         let index;
         while ((index = buffer.indexOf("\n")) >= 0) {
@@ -798,12 +810,21 @@ class ArmSerial {
       if (this.connected) {
         this.rejectPending(new Error(`串口读取中断：${error.message}`));
         this.setState(false, "连接中断");
+        await this.closeResources();
       }
     }
   }
 
   handleLine(line) {
-    if (line.startsWith("READY")) this.sawReady = true;
+    if (line.startsWith("READY")) {
+      this.sawReady = true;
+      if (this.connected) {
+        this.rejectPending(new Error("控制器已复位"));
+        this.setState(false, "控制器复位，请移开纸后重新连接");
+        void this.closeResources();
+        return;
+      }
+    }
     if (!this.pending) return;
     const pending = this.pending;
     const matched = pending.expected.some((token) => line === token || line.startsWith(`${token} `));
@@ -847,13 +868,9 @@ class ArmSerial {
   }
 
   async sendLine(line, expected = ["OK"], timeoutMs = 5000) {
+    if (this.pending) throw new Error("正在等待上一条指令");
     const waiter = this.waitForLine(expected, timeoutMs);
-    try {
-      await this.writeRaw(`${line}\n`);
-    } catch (error) {
-      this.rejectPending(error);
-      throw error;
-    }
+    this.writeRaw(line + "\n").catch(error => this.rejectPending(error));
     return waiter;
   }
 
@@ -869,6 +886,7 @@ class ArmSerial {
   async disconnect() {
     try {
       if (this.connected) await this.stop();
+      this.connected = false;
       await this.closeResources();
     } finally {
       this.rejectPending(new Error("连接已断开"));
@@ -913,27 +931,32 @@ function updateConnectionUI(connected, message = "") {
   dom.serialNote.classList.toggle("is-good", connected);
   dom.serialNote.classList.remove("is-bad");
   if (connected) {
-    dom.serialNote.textContent = "串口已就绪。点击“开始绘制”后，网页会逐段发送轨迹并等待 Arduino 返回 OK。";
+    dom.serialNote.textContent = "已读取指令角度。让笔尖轻触废纸，先试“一”。写完请移开纸，再断开或重连 USB。";
   } else if (message && message !== "机械臂未连接") {
     dom.serialNote.classList.add("is-bad");
     dom.serialNote.textContent = message;
   } else {
-    dom.serialNote.textContent = "用桌面版 Chrome 或 Edge 打开本网站，点右上角“连接 USB 串口”；USB 线连接的是当前电脑上的 Arduino。";
+    dom.serialNote.textContent = "模拟不驱动舵机。请先让笔尖离纸，再用电脑 Chrome 或 Edge 连接 USB，复位可能回中。";
   }
 }
 
 async function toggleConnection() {
-  if (!serial) return;
+  if (!serial || state.playing || state.connecting) return;
   if (state.connected) {
-    if (state.playing) await stopDrawing();
+    state.connecting = true;
+    syncButtons();
     try {
       await serial.disconnect();
     } catch (error) {
       toast(`断开失败：${error.message}`, "error");
+    } finally {
+      state.connecting = false;
+      syncButtons();
     }
     return;
   }
-  dom.connectBtn.disabled = true;
+  state.connecting = true;
+  syncButtons();
   try {
     await serial.connect();
     toast("USB 串口已连接，可以开始绘制。", "success");
@@ -941,20 +964,31 @@ async function toggleConnection() {
     serial.setState(false, error.message || "连接失败");
     toast(`连接失败：${error.message || error}`, "error", 5000);
   } finally {
-    dom.connectBtn.disabled = false;
+    state.connecting = false;
+    syncButtons();
   }
 }
 
-function setPlaybackUI(playing) {
-  state.playing = playing;
-  dom.playBtn.disabled = playing;
-  dom.stopBtn.disabled = !playing;
-  dom.undoBtn.disabled = playing;
-  dom.clearBtn.disabled = playing;
-  dom.sampleDaBtn.disabled = playing;
-  dom.textGenerateBtn.disabled = playing;
-  dom.aiGenerateBtn.disabled = playing;
-  if (!playing) refreshIcons();
+function syncButtons() {
+  const busy = state.playing || state.connecting || state.generating;
+  const bad = !state.plan?.commands.length || state.plan.error;
+  dom.playBtn.disabled = !!(busy || bad || !state.connected);
+  dom.simulateBtn.disabled = !!(busy || bad);
+  dom.connectBtn.disabled = !!busy || !window.isSecureContext || !ArmSerial.isSupported();
+  dom.stopBtn.disabled = !state.playing;
+  for (const el of document.querySelectorAll(".left-panel button, .left-panel input, .left-panel textarea, .right-panel input, #resetCalibBtn, #firmwareBtn")) {
+    el.disabled = !!busy;
+  }
+  dom.testLiftBtn.disabled = !!busy || !state.connected || !(state.lift.s || state.lift.e);
+  dom.useLift.disabled = !!busy || !state.lift.tested;
+  dom.stopBtn.querySelector("span").textContent = state.run?.mode === "simulate" ? "停止模拟" : "急停";
+  document.body.classList.toggle("in-motion", state.playing && state.run?.mode !== "simulate");
+}
+
+function resetLift() {
+  state.lift.tested = state.lift.enabled = false;
+  dom.useLift.checked = false;
+  dom.liftHint.textContent = "先试抬，目测离纸且偏移很小再启用。不同位置的抬升高度可能不同。";
 }
 
 function setProgress(completed, total, label) {
@@ -964,56 +998,125 @@ function setProgress(completed, total, label) {
   dom.progressLabel.textContent = label;
 }
 
-async function playPlan() {
-  if (state.playing) return;
-  if (!state.plan || state.plan.commands.length === 0) {
-    toast("画布还是空的，先画一个形状或载入示例。", "error");
-    return;
+function confirmMotion(test) {
+  if (state.playing || !state.connected || !state.pose || state.activeStroke) return;
+  let plan = state.plan;
+  const { s, e } = state.lift;
+  if (test) {
+    const anchor = poseOf(state.pose);
+    const up = { ...anchor, s: anchor.s + s, e: anchor.e + e };
+    if (!validPose(up) || (!s && !e)) return toast("请选择有效的微调角度。", "error");
+    plan = { anchor, commands: [
+      { ...up, durationMs: 700, kind: "lift" },
+      { ...anchor, durationMs: 700, kind: "lower" },
+    ] };
+    dom.runSummary.textContent = "底座保持不动。肩 1 从 " + anchor.s + "° 到 " + up.s +
+      "°，肩 2 从 " + anchor.e + "° 到 " + up.e + "°。停留 1.5 秒后放回。";
+  } else {
+    if (plan.error || !plan.commands.length) return;
+    dom.runSummary.textContent = describeRange(plan) + "。从当前笔尖开始，写完保持末笔位置。";
   }
-  if (!serial || !state.connected) {
-    toast("先点右上角“连接 USB 串口”，并确认已经上传 ArmStream.ino。", "error");
-    return;
-  }
+  dom.runTitle.textContent = test ? "确认双肩试抬" : "确认实机写字";
+  dom.runWarning.hidden = !test && !plan.connectors.length;
+  dom.runWarning.textContent = test ? "方向未标定，可能向下压纸。首次仅调一只肩 1°，如有顶紧立即断电。" : dom.connectorWarningText.textContent;
+  dom.runDialog.returnValue = "cancel";
+  dom.runDialog.onclose = () => {
+    if (dom.runDialog.returnValue === "write" && state.connected && (test || plan === state.plan)) {
+      void playPlan(test ? "test" : "write", plan);
+    }
+  };
+  dom.runDialog.showModal();
+}
 
-  setPlaybackUI(true);
-  setProgress(0, state.plan.commands.length, "准备回中…");
+async function playPlan(mode, plan) {
+  const simulate = mode === "simulate", test = mode === "test";
+  if (state.playing || state.connecting || state.generating || state.activeStroke || !plan?.commands.length ||
+      plan.error || (!simulate && !state.connected)) return;
+  const run = { mode, cancelled: false };
+  state.run = run;
+  state.playing = true;
+  if (test) resetLift();
+  const total = plan.commands.length;
   let completed = 0;
-
+  state.trace = test ? null : { plan, count: 0 };
+  syncButtons();
+  setProgress(0, total, simulate ? "屏幕模拟" : "核对起笔角度");
+  redrawCanvas();
   try {
-    for (let i = 0; i < state.plan.commands.length; i += 1) {
-      if (!state.playing) break;
-      const command = state.plan.commands[i];
-      const line = `M ${command.b} ${command.s} ${command.e} ${command.durationMs}`;
-      const result = await serial.sendLine(
-        line,
-        ["OK", "STOP"],
-        command.durationMs + 6000,
-      );
-      if (result.line === "STOP") {
-        setProgress(completed, state.plan.commands.length, "已急停");
-        toast("机械臂已急停，停在当前姿态。", "error");
-        return;
+    if (!simulate) {
+      const pose = await serial.queryPose();
+      state.pose = pose;
+      if (!samePose(pose, plan.anchor)) throw new Error("起笔角度已变化，请重新检查范围");
+    }
+    const phases = { lift: "抬笔", travel: "移到下一笔", lower: "落笔", draw: "写字", connector: "贴纸连线" };
+    for (const cmd of plan.commands) {
+      if (run.cancelled) break;
+      if (!validPose(cmd) || !Number.isInteger(cmd.durationMs) || cmd.durationMs < 30 || cmd.durationMs > 30000)
+        throw new Error("指令超出范围");
+      dom.progressLabel.textContent = (simulate ? "模拟 · " : "实机 · ") + phases[cmd.kind];
+      if (simulate) {
+        await new Promise(resolve => {
+          const timer = setTimeout(resolve, cmd.durationMs);
+          run.cancelWait = () => { clearTimeout(timer); resolve(); };
+        });
+      } else {
+        if (!state.connected) throw new Error("串口已断开");
+        const r = await serial.sendLine("M " + [cmd.b,cmd.s,cmd.e,cmd.durationMs].join(" "), ["OK","STOP"], cmd.durationMs + 2000);
+        if (r.line !== "OK") run.cancelled = true;
+        else state.pose = poseOf(cmd);
       }
-      completed += 1;
-      const label = i === 0 ? "正在回到中位…" : `正在绘制 ${completed}/${state.plan.commands.length}`;
-      setProgress(completed, state.plan.commands.length, label);
+      if (run.cancelled) break;
+      completed++;
+      if (state.trace) state.trace.count = completed;
+      redrawCanvas();
+      setProgress(completed, total, dom.progressLabel.textContent);
+      if (test && completed === 1) {
+        dom.progressLabel.textContent = "观察笔尖是否离纸";
+        await new Promise(resolve => {
+          const timer = setTimeout(resolve, 1500);
+          run.cancelWait = () => { clearTimeout(timer); resolve(); };
+        });
+      }
     }
-    if (completed === state.plan.commands.length) {
-      setProgress(completed, state.plan.commands.length, "绘制完成");
-      toast("轨迹发送完成，机械臂已完成动作。", "success");
+    if (!simulate && !state.connected) throw new Error("连接中断，请先检查笔位");
+    if (!simulate) {
+      state.pose = await serial.queryPose();
+      if (!run.cancelled && !samePose(state.pose, plan.commands.at(-1))) throw new Error("终点角度不符");
     }
-  } catch (error) {
-    dom.progressLabel.textContent = "串口动作中断";
-    toast(`绘制中断：${error.message}`, "error", 5500);
+    if (run.cancelled) {
+      dom.progressLabel.textContent = simulate ? "模拟已停止" : "已中止，请检查笔位";
+      if (!simulate) resetLift();
+    } else if (test) {
+      state.lift.tested = true;
+      dom.liftHint.textContent = "仅在确认笔尖离纸且能回到原点后勾选。若向下压纸，请改用相反方向。";
+      dom.progressLabel.textContent = "已发送试抬与放回指令";
+    } else {
+      dom.progressLabel.textContent = simulate ? "模拟完成 · 未驱动机械臂" : "指令已完成 · 请检查纸面";
+    }
+  } catch (err) {
+    dom.progressLabel.textContent = "已中断 · " + err.message;
+    toast(err.message, "error");
+    if (!simulate && serial.connected) await serial.disconnect();
   } finally {
-    setPlaybackUI(false);
+    state.playing = false;
+    state.run = null;
+    if (!simulate) {
+      state.trace = null;
+      state.plan = buildPlan();
+      updatePlanPreview();
+      redrawCanvas();
+    }
+    syncButtons();
   }
 }
 
 async function stopDrawing() {
-  if (!state.playing || !serial) return;
-  dom.progressLabel.textContent = "正在急停…";
-  await serial.stop();
+  const run = state.run;
+  if (!run || run.cancelled) return;
+  run.cancelled = true;
+  dom.progressLabel.textContent = "正在停止";
+  run.cancelWait?.();
+  if (run.mode !== "simulate") await serial.stop();
 }
 
 // ---------------------------------------------------------------------------
@@ -1029,20 +1132,32 @@ function switchMode(mode) {
   });
 }
 
-function loadSampleDa() {
-  if (state.playing) return;
-  state.activeStroke = null;
-  state.strokes = [[
-    { x: 0.16, y: 0.24 },
-    { x: 0.84, y: 0.24 },
-    { x: 0.50, y: 0.24 },
-    { x: 0.88, y: 0.82 },
-    { x: 0.50, y: 0.24 },
-    { x: 0.12, y: 0.82 },
-  ]];
-  rebuildPlan();
-  toast("已载入单线“大”示例：回描段会画得稍粗。", "info", 3000);
+const samples = {
+  "一": [[.20,.5],[.80,.5]],
+  "十": [[.5,.5],[.14,.5],[.86,.5],[.5,.5],[.5,.10],[.5,.90]],
+  "口": [[.18,.16],[.82,.16],[.82,.84],[.18,.84],[.18,.16]],
+  "大": [[.50,.35],[.50,.10],[.50,.35],[.14,.35],[.86,.35],
+          [.50,.35],[.46,.53],[.34,.72],[.12,.88],[.34,.72],[.46,.53],
+          [.50,.35],[.59,.55],[.71,.73],[.88,.87]],
+};
+
+function glyph(name) {
+  return [samples[name].map(([x,y]) => ({ x,y }))];
 }
+
+function loadSample(name, notify = true) {
+  if (state.playing) return;
+  const line = name === "一";
+  state.activeStroke = null;
+  state.strokes = glyph(name);
+  Object.assign(state.calib, { charSize: 50, baseSwing: line ? 10 : 30,
+    nearAngle: 70, farAngle: 110, speed: line ? 2 : 15, stepSize: 0.024 });
+  syncCalibrationControls();
+  rebuildPlan();
+  if (notify) toast("已载入“" + name + "”，先点模拟试写查看路线。");
+}
+
+function loadSampleDa() { loadSample("大"); }
 
 function undoStroke() {
   if (state.playing || state.strokes.length === 0) return;
@@ -1060,11 +1175,13 @@ function clearCanvas() {
 
 function applyTextToCanvas() {
   if (state.playing) return;
-  const strokes = generateTextOutline(dom.textInput.value);
+  const text = dom.textInput.value.trim();
+  const simple = Object.hasOwn(samples, text);
+  const strokes = simple ? glyph(text) : generateTextOutline(text);
   if (strokes.length === 0) return;
   state.strokes = strokes;
   rebuildPlan();
-  toast(`已从文字提取 ${strokes.length} 条轮廓轨迹。多轮廓之间的橙色虚线会实际画出。`, "success", 4200);
+  toast(simple ? "已载入单线路径。" : "已生成轮廓，请先模拟检查笔画之间的移动。", "success");
 }
 
 function syncCalibrationControls() {
@@ -1125,10 +1242,11 @@ function bindCalibration() {
     rebuildPlan();
   });
   dom.resetCalibBtn.addEventListener("click", () => {
+    resetLift();
     state.calib = { ...DEFAULT_CALIB };
     syncCalibrationControls();
     rebuildPlan();
-    toast("机械臂映射已恢复默认的 200% 摆幅。", "info");
+    toast("已切换到 200% 摆幅，请重新核对动作范围。", "info");
   });
 }
 
@@ -1143,7 +1261,9 @@ function init() {
     "speed", "speedOut", "stepSize", "stepSizeOut", "mirrorX", "invertReach",
     "resetCalibBtn", "commandBadge", "planPreview", "connectorWarning",
     "connectorWarningText", "progressLabel", "progressPercent", "progressFill",
-    "playBtn", "stopBtn", "serialNote",
+    "playBtn", "stopBtn", "serialNote", "penCaption", "simulateBtn",
+    "sampleLineBtn", "sampleBoxBtn", "sampleTenBtn", "liftS", "liftE", "liftSOut", "liftEOut",
+    "useLift", "testLiftBtn", "liftHint", "connectorLegend", "runDialog", "runSummary", "runWarning", "runTitle",
   ].forEach((id) => {
     dom[id] = $(id);
   });
@@ -1186,7 +1306,29 @@ function init() {
     redrawCanvas();
   });
   dom.connectBtn.addEventListener("click", toggleConnection);
-  dom.playBtn.addEventListener("click", playPlan);
+  dom.playBtn.addEventListener("click", () => confirmMotion(false));
+  dom.simulateBtn.addEventListener("click", () => playPlan("simulate", state.plan));
+  dom.testLiftBtn.addEventListener("click", () => confirmMotion(true));
+  dom.sampleLineBtn.addEventListener("click", () => loadSample("一"));
+  dom.sampleTenBtn.addEventListener("click", () => loadSample("十"));
+  dom.sampleBoxBtn.addEventListener("click", () => loadSample("口"));
+  for (const name of ["liftS", "liftE"]) {
+    dom[name].addEventListener("input", () => {
+      const v = Number(dom[name].value);
+      state.lift[name === "liftS" ? "s" : "e"] = v;
+      dom[name + "Out"].textContent = (v > 0 ? "+" : "") + v + "°";
+      resetLift();
+      rebuildPlan();
+    });
+  }
+  dom.useLift.addEventListener("change", () => {
+    state.lift.enabled = dom.useLift.checked && state.lift.tested;
+    rebuildPlan();
+  });
+  window.addEventListener("keydown", event => {
+    if (event.key === "Escape" && state.playing) void stopDrawing();
+  });
+  window.addEventListener("pagehide", () => { if (state.playing) void stopDrawing(); });
   dom.stopBtn.addEventListener("click", stopDrawing);
 
   dom.firmwareBtn.addEventListener("click", () => dom.firmwareDialog.showModal());
@@ -1199,17 +1341,7 @@ function init() {
   syncCalibrationControls();
   refreshIcons();
 
-  // Open with a useful, immediately inspectable example.
-  state.strokes = [[
-    { x: 0.16, y: 0.24 },
-    { x: 0.84, y: 0.24 },
-    { x: 0.50, y: 0.24 },
-    { x: 0.88, y: 0.82 },
-    { x: 0.50, y: 0.24 },
-    { x: 0.12, y: 0.82 },
-  ]];
-  rebuildPlan();
-  setProgress(0, 0, "尚未开始");
+  loadSample("大", false);
 
   // Test/debug surface; not required by the UI.
   window.DrawArmStudio = {

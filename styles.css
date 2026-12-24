@@ -422,58 +422,10 @@ svg {
   margin-top: 12px;
 }
 
-.sample-button {
-  width: 100%;
-  margin-top: 10px;
-  border: 1px solid #c6d5dc;
-  border-radius: 7px;
-  background: #f8fbfc;
-  padding: 10px;
-  display: grid;
-  grid-template-columns: 42px 1fr 18px;
-  align-items: center;
-  gap: 9px;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease;
-}
-
-.sample-button:hover {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-
-.sample-glyph {
-  width: 42px;
-  height: 42px;
-  display: grid;
-  place-items: center;
-  border: 1px solid #f0b99e;
-  border-radius: 6px;
-  background: #fff;
-  color: var(--accent);
-  font-family: "KaiTi", "STKaiti", "Microsoft YaHei", sans-serif;
-  font-size: 27px;
-  font-weight: 700;
-}
-
-.sample-button strong,
-.sample-button small {
-  display: block;
-}
-
-.sample-button strong {
-  font-size: 12px;
-  color: var(--ink);
-}
-
-.sample-button small {
-  margin-top: 3px;
-  font-size: 10px;
-  color: var(--muted);
-  line-height: 1.35;
-}
-
+.test-kit { margin: 18px 0; padding-top: 16px; border-top: 1px solid var(--line); }
+.test-kit p { font-size: 14px; line-height: 1.6; color: var(--muted); margin: 8px 0; }
+.samples { display: grid; gap: 6px; grid-template-columns: repeat(4, 1fr); }
+.samples .btn { font-size: 21px; padding: 8px 4px; color: var(--teal); }
 .tip-box,
 .warning-banner {
   display: flex;
@@ -621,7 +573,7 @@ svg {
 }
 
 .canvas-frame {
-  width: min(100%, calc(100vh - 205px));
+  width: min(100%, calc(100vh - 365px));
   min-width: 360px;
   aspect-ratio: 1 / 1;
   position: relative;
@@ -993,7 +945,7 @@ input[type="range"] {
     grid-column: 1 / -1;
     max-height: none;
     display: grid;
-    grid-template-columns: 1.2fr 1fr 1fr;
+    grid-template-columns: 1.2fr 1fr;
     gap: 16px;
   }
 
@@ -1066,3 +1018,30 @@ input[type="range"] {
     justify-content: space-between;
   }
 }
+
+.pen-caption { font-size: 14px; color: var(--teal); font-weight: 700; margin-bottom: 10px; }
+.pen-caption.problem { color: var(--danger); }
+.execute-section { margin-top: 10px; padding-top: 12px; }
+.execute-section .btn { padding-inline: 12px; font-size: 14px; }
+.execute-section .serial-note, .plan-row, .plan-row strong, .progress-head, .canvas-legend { font-size: 13px; }
+.execute-section .serial-note { line-height: 1.5; }
+.legend-dot { background: var(--teal); }
+#stopBtn:enabled { background: var(--danger); color: white; }
+body.in-motion #stopBtn { position: fixed; right: 16px; bottom: 16px; z-index: 90; padding: 16px 26px; box-shadow: var(--shadow); }
+#runDialog p { line-height: 1.7; }
+#runDialog .execute-buttons { justify-content: end; }
+#runDialog h2 { margin: 0; }
+@media (max-width: 540px) {
+  .execute-section .btn { padding: 9px; }
+  .execute-section .btn svg { display: none; }
+  .canvas-legend { gap: 9px; font-size: 12px; }
+}
+
+.lift-box { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 14px; font-size: 14px; }
+.lift-box summary { font-weight: 700; cursor: pointer; color: var(--teal); }
+.lift-box p { color: var(--muted); line-height: 1.55; margin: 9px 0; }
+.lift-box output { float: right; font-weight: 700; }
+.lift-box .check-option { font-size: 14px; margin-top: 14px; }
+.lift-box label { display: block; margin-top: 10px; }
+.lift-box input[type="range"] { margin-block: 9px; }
+body.lift-active .legend-line.connector { border-color: var(--blue); }
