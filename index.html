@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>笔画工坊 · DrawArm Studio</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="styles.css?v=pen3">
+  <link rel="stylesheet" href="styles.css?v=pen4">
 </head>
 <body>
   <div class="app-shell">
@@ -73,7 +73,7 @@
           </div>
           <div class="test-kit">
             <h3>小幅试笔</h3>
-            <p>“一”用 3 秒让底座转 6°。选字只载入轨迹，点实机写字才会动。</p>
+            <p>选字后先调笔高，确认起点再写。“一”约 3 秒，底座转 6°。</p>
             <div class="samples">
               <button class="btn btn-secondary" id="sampleLineBtn" type="button">一</button>
               <button class="btn btn-secondary" id="sampleTenBtn" type="button">十</button>
@@ -190,7 +190,7 @@
             </button>
             <button class="btn btn-primary btn-grow" id="playBtn" type="button">
               <i data-lucide="play"></i>
-              <span>实机写字</span>
+              <span>实机落笔</span>
             </button>
             <button class="btn btn-danger" id="stopBtn" type="button" disabled>
               <i data-lucide="square"></i>
@@ -288,16 +288,46 @@
     </main>
   </div>
 
+  <dialog class="modal" id="positionDialog" aria-labelledby="positionTitle">
+    <div class="modal-head">
+      <h2 id="positionTitle">确认起笔位置</h2>
+      <span id="positionMode"></span>
+    </div>
+    <div class="modal-body">
+      <h3>1　慢慢靠近纸面</h3>
+      <p id="positionHelp"></p>
+      <div class="position-controls">
+        <select id="jogDirection" aria-label="肩部调节方向">
+          <option value="">选择试降方向</option>
+          <option value="s-">肩 1 · D10 −1°</option>
+          <option value="s+">肩 1 · D10 +1°</option>
+          <option value="e-">肩 2 · D11 −1°</option>
+          <option value="e+">肩 2 · D11 +1°</option>
+        </select>
+        <button type="button" class="btn btn-dark" id="jogBtn">试降一步</button>
+        <button type="button" class="btn btn-secondary" id="undoJogBtn">撤回一步</button>
+      </div>
+      <div id="positionStatus" role="status"></div>
+      <h3>2　笔尖轻触纸面后再确认</h3>
+      <p id="positionRange"></p>
+      <p id="positionWarning" class="warning-banner" hidden></p>
+    </div>
+    <div class="position-footer">
+      <button type="button" class="btn btn-secondary" id="cancelPositionBtn" autofocus>取消</button>
+      <button type="button" class="btn btn-primary" id="confirmPositionBtn">确认起点并写字</button>
+    </div>
+  </dialog>
+
   <dialog class="modal" id="runDialog" aria-labelledby="runTitle">
     <form method="dialog">
-      <div class="modal-head"><h2 id="runTitle">确认实机试写</h2></div>
+      <div class="modal-head"><h2 id="runTitle">确认双肩试抬</h2></div>
       <div class="modal-body">
         <p id="runSummary"></p>
         <p id="runWarning" class="warning-banner" hidden></p>
-        <p>请确认笔尖轻触废纸，移动范围内没有障碍物，手已移开。按 Esc 或点急停可中止发送。</p>
+        <p>请确认移动范围内没有障碍物，手已移开。按 Esc 或点急停可中止发送。</p>
         <div class="execute-buttons">
           <button class="btn btn-secondary" value="cancel" autofocus>取消</button>
-          <button class="btn btn-primary" value="write">确认开始写字</button>
+          <button class="btn btn-primary" value="write">开始试抬</button>
         </div>
       </div>
     </form>
@@ -318,7 +348,7 @@
         <li><strong>保持原来的三路接线不变：</strong>D9 底座、D10 肩舵机 1、D11 肩舵机 2；舵机仍由外部 5V 供电，并与 Uno 共地。</li>
         <li>先让笔尖离纸。<a href="ArmStream/ArmStream.ino" download="ArmStream.ino">下载 ArmStream 3 固件</a>，在 Arduino IDE 打开，选择 Uno 和对应 COM 口，点击上传。新固件支持读取指令角度，并修正旧版动作解析。</li>
         <li>上传完成后关闭 Arduino IDE（至少关闭串口监视器），回到本网页点“连接 USB 串口”。浏览器会接管同一个 USB COM 口。</li>
-        <li>等机械臂静止后垫好废纸，调整笔尖轻触纸面。先选“一”，点“模拟试写”，确认方向和可移动范围后再点“实机写字”。</li>
+        <li>等机械臂静止，垫好废纸。选“一”，先模拟，再点“实机落笔”。选肩部方向，每点一步观察笔尖，反向就撤回。笔尖轻触纸面后确认起点开始写。</li>
       </ol>
       <div class="protocol-box">
         <div><span>固件串口</span><strong>115200 baud</strong></div>
@@ -331,7 +361,7 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="app.js?v=pen3"></script>
+  <script src="app.js?v=pen4"></script>
   <script async src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" onload="refreshIcons()"></script>
 </body>
 </html>

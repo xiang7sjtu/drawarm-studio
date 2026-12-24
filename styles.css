@@ -1045,3 +1045,34 @@ body.in-motion #stopBtn { position: fixed; right: 16px; bottom: 16px; z-index: 9
 .lift-box label { display: block; margin-top: 10px; }
 .lift-box input[type="range"] { margin-block: 9px; }
 body.lift-active .legend-line.connector { border-color: var(--blue); }
+
+
+#positionDialog { width: min(520px, calc(100vw - 24px)); max-height: 92dvh; }
+#positionDialog .modal-head { align-items: center; gap: 8px; }
+#positionMode {
+  font-size: 12px; font-weight: 700; color: var(--teal);
+  background: var(--teal-soft); border-radius: 5px; padding: 4px 8px;
+}
+#positionDialog .modal-body { display: grid; gap: 10px; padding-bottom: 16px; }
+#positionDialog h3 { margin: 0; font-size: 15px; }
+#positionDialog p { margin: 0; font-size: 13px; line-height: 1.65; color: var(--ink-soft); }
+#positionDialog #positionWarning { color: var(--accent-dark); }
+.position-controls, .position-footer { display: grid; gap: 8px; }
+.position-controls { grid-template-columns: 1fr auto auto; }
+#jogDirection {
+  font: inherit; font-size: 14px; color: var(--ink); background: white;
+  border: 1px solid var(--line-strong); border-radius: 6px; padding: 9px; min-width: 0;
+}
+#positionStatus {
+  margin-bottom: 8px; padding: 10px 12px; border-radius: 6px; background: var(--teal-soft);
+  color: #135d55; font-size: 13px; font-variant-numeric: tabular-nums; line-height: 1.65;
+}
+.position-footer {
+  position: sticky; bottom: 0; padding: 14px 20px; background: white;
+  border-top: 1px solid var(--line); grid-template-columns: 1fr 2fr;
+}
+@media (max-width: 460px) {
+  .position-controls { grid-template-columns: 1fr 1fr; }
+  #jogDirection { grid-column: 1 / -1; }
+  #positionDialog .btn { padding-inline: 6px; }
+}

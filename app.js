@@ -313,9 +313,9 @@ function durationForMove(from, to, speed) {
   return Math.max(45, Math.ceil(delta * 200 / speed) * 5);
 }
 
-function buildPlan() {
+function buildPlan(origin = state.pose || HOME_POSE) {
   const commands = [], connectors = [];
-  const anchor = poseOf(state.pose || HOME_POSE);
+  const anchor = poseOf(origin);
   const start = state.strokes[0]?.[0];
   const lift = state.lift;
   const useLift = lift.enabled && lift.tested && Boolean(lift.s || lift.e);
@@ -710,6 +710,8 @@ class ArmSerial {
     state.connected = connected;
     if (!connected) {
       state.pose = null;
+      lastDirection = "";
+      if (placement) closePlacement();
       resetLift();
       if (dom.runDialog.open) dom.runDialog.close("cancel");
     }
@@ -931,7 +933,7 @@ function updateConnectionUI(connected, message = "") {
   dom.serialNote.classList.toggle("is-good", connected);
   dom.serialNote.classList.remove("is-bad");
   if (connected) {
-    dom.serialNote.textContent = "已读取指令角度。让笔尖轻触废纸，先试“一”。写完请移开纸，再断开或重连 USB。";
+    dom.serialNote.textContent = "点“实机落笔”逐步调低笔尖，每次确认起点后才会写。移开纸再断开或重连 USB。";
   } else if (message && message !== "机械臂未连接") {
     dom.serialNote.classList.add("is-bad");
     dom.serialNote.textContent = message;
@@ -970,7 +972,7 @@ async function toggleConnection() {
 }
 
 function syncButtons() {
-  const busy = state.playing || state.connecting || state.generating;
+  const busy = !!placement || state.playing || state.connecting || state.generating;
   const bad = !state.plan?.commands.length || state.plan.error;
   dom.playBtn.disabled = !!(busy || bad || !state.connected);
   dom.simulateBtn.disabled = !!(busy || bad);
@@ -998,40 +1000,168 @@ function setProgress(completed, total, label) {
   dom.progressLabel.textContent = label;
 }
 
-function confirmMotion(test) {
-  if (state.playing || !state.connected || !state.pose || state.activeStroke) return;
-  let plan = state.plan;
-  const { s, e } = state.lift;
-  if (test) {
-    const anchor = poseOf(state.pose);
-    const up = { ...anchor, s: anchor.s + s, e: anchor.e + e };
-    if (!validPose(up) || (!s && !e)) return toast("请选择有效的微调角度。", "error");
-    plan = { anchor, commands: [
-      { ...up, durationMs: 700, kind: "lift" },
-      { ...anchor, durationMs: 700, kind: "lower" },
-    ] };
-    dom.runSummary.textContent = "底座保持不动。肩 1 从 " + anchor.s + "° 到 " + up.s +
-      "°，肩 2 从 " + anchor.e + "° 到 " + up.e + "°。停留 1.5 秒后放回。";
-  } else {
-    if (plan.error || !plan.commands.length) return;
-    dom.runSummary.textContent = describeRange(plan) + "。从当前笔尖开始，写完保持末笔位置。";
+// One placement session per drawing. The controller reports commands, not contact.
+const STEP_LIMIT = 5;
+let placement = null;
+let lastDirection = "";
+
+function openPlacement(simulate) {
+  if (placement || state.playing || state.connecting || state.generating || state.activeStroke ||
+      !state.plan?.commands.length || state.plan.error || (!simulate && (!state.connected || !state.pose))) return;
+  placement = { simulate, pose: poseOf(state.plan.anchor), source: state.plan, plan: state.plan,
+    history: [], busy: false, moving: false, cancelled: false };
+  dom.positionMode.textContent = simulate ? "模拟 · 不动实机" : "实机 · 手离开连杆";
+  dom.positionHelp.textContent = simulate
+    ? "模拟只改变屏幕上的角度。可试降一步，也可以直接确认预览笔迹。"
+    : "已贴纸可直接确认。否则选一只肩，每次只动 1°，停住看笔尖。方向反了就撤回换向。看不出变化时先停止，别连续点。";
+  dom.jogDirection.value = simulate ? "s-" : lastDirection;
+  dom.confirmPositionBtn.textContent = simulate ? "确认起点并模拟" : "确认起点并写字";
+  syncButtons();
+  renderPlacement();
+  dom.positionDialog.showModal();
+}
+
+function nextStep(p) {
+  const d = dom.jogDirection.value;
+  if (!/^[se][+-]$/.test(d) || p.history.length >= STEP_LIMIT) return null;
+  const target = poseOf(p.pose);
+  target[d[0]] += d[1] === "+" ? 1 : -1;
+  return validPose(target) ? target : null;
+}
+
+function renderPlacement() {
+  const p = placement;
+  if (!p) return;
+  const { plan, pose, busy, history } = p;
+  const step = nextStep(p);
+  dom.jogDirection.disabled = busy;
+  dom.jogBtn.disabled = busy || !step;
+  dom.undoJogBtn.disabled = busy || !history.length;
+  dom.confirmPositionBtn.disabled = busy || !!plan.error || !plan.commands.length;
+  dom.cancelPositionBtn.disabled = p.cancelled;
+  dom.cancelPositionBtn.textContent = p.cancelled ? "正在停止" : busy ? "停止" : "取消";
+  dom.cancelPositionBtn.classList.toggle("btn-danger", busy);
+  dom.cancelPositionBtn.classList.toggle("btn-secondary", !busy);
+  const note = busy ? "正在微调…" : history.length >= STEP_LIMIT ? "已达 5 步，请检查笔位" :
+    !step && dom.jogDirection.value ? "方向超限" : "已调 " + history.length + " / " + STEP_LIMIT + " 步";
+  dom.positionStatus.textContent = note + "　" + (p.simulate ? "模拟" : "指令") +
+    "角度 · 底座 " + pose.b + "° / 肩 1 " + pose.s + "° / 肩 2 " + pose.e + "°";
+  dom.positionRange.textContent = "写字范围 · " + describeRange(plan) + "。从这里开始，写完停在末笔。";
+  dom.positionWarning.hidden = !plan.error && !plan.connectors.length;
+  dom.positionWarning.textContent = plan.error || dom.connectorWarningText.textContent;
+}
+
+function closePlacement() {
+  placement = null;
+  if (dom.positionDialog.open) dom.positionDialog.close();
+  syncButtons();
+}
+
+function cancelPlacement() {
+  const p = placement;
+  if (!p || p.cancelled) return;
+  p.cancelled = true;
+  if (p.busy) {
+    renderPlacement();
+    if (p.moving && !p.simulate) void serial.stop();
+    return;
   }
-  dom.runTitle.textContent = test ? "确认双肩试抬" : "确认实机写字";
-  dom.runWarning.hidden = !test && !plan.connectors.length;
-  dom.runWarning.textContent = test ? "方向未标定，可能向下压纸。首次仅调一只肩 1°，如有顶紧立即断电。" : dom.connectorWarningText.textContent;
+  closePlacement();
+  if (!p.simulate) rebuildPlan();
+}
+
+async function jogPen(undo = false) {
+  const p = placement;
+  if (!p || p.busy || p.cancelled || p.source !== state.plan) return;
+  const target = undo ? p.history.at(-1) : nextStep(p);
+  if (!target) return;
+  p.busy = true;
+  renderPlacement();
+  try {
+    if (p.simulate) {
+      await new Promise(resolve => setTimeout(resolve, 400));
+    } else {
+      const before = await serial.queryPose();
+      if (placement !== p || !state.connected) return;
+      state.pose = before;
+      if (!samePose(before, p.pose)) throw new Error("起点已变化，请重新调笔");
+      if (p.cancelled) return;
+      p.moving = true;
+      const reply = await serial.sendLine("M " + [target.b, target.s, target.e, 650].join(" "), ["OK", "STOP"], 2650);
+      p.moving = false;
+      if (placement !== p || !state.connected) return;
+      const after = await serial.queryPose();
+      if (placement !== p || !state.connected) return;
+      state.pose = after;
+      if (reply.line !== "OK") p.cancelled = true;
+      if (p.cancelled) return;
+      if (!samePose(after, target)) throw new Error("微调角度不符，请检查笔位");
+    }
+    if (placement !== p || p.cancelled) return;
+    if (undo) p.history.pop();
+    else p.history.push(p.pose);
+    p.pose = target;
+    p.plan = buildPlan(target);
+  } catch (err) {
+    if (placement !== p) return;
+    p.cancelled = true;
+    if (!p.simulate && serial.connected) await serial.disconnect();
+    toast(err.message, "error");
+  } finally {
+    if (placement === p) {
+      p.busy = false;
+      if (p.cancelled) {
+        closePlacement();
+        if (!p.simulate) rebuildPlan();
+      } else renderPlacement();
+    }
+  }
+}
+
+function confirmPlacement() {
+  const p = placement;
+  if (!p || !dom.positionDialog.open || p.busy || p.cancelled || p.source !== state.plan ||
+      p.plan.error || !p.plan.commands.length || (!p.simulate && !state.connected)) return;
+  if (!p.simulate && p.history.length) {
+    const prev = p.history.at(-1);
+    const axis = p.pose.s !== prev.s ? "s" : "e";
+    lastDirection = axis + (p.pose[axis] > prev[axis] ? "+" : "-");
+  }
+  return playPlan(p.simulate ? "simulate" : "write", p.plan, p);
+}
+
+function confirmLiftTest() {
+  if (placement || state.playing || !state.connected || !state.pose || state.activeStroke) return;
+  const { s, e } = state.lift;
+  const anchor = poseOf(state.pose);
+  const up = { ...anchor, s: anchor.s + s, e: anchor.e + e };
+  if (!validPose(up) || (!s && !e)) return toast("请选择有效的微调角度。", "error");
+  const plan = { anchor, commands: [
+    { ...up, durationMs: 700, kind: "lift" },
+    { ...anchor, durationMs: 700, kind: "lower" },
+  ] };
+  dom.runSummary.textContent = "底座保持不动。肩 1 从 " + anchor.s + "° 到 " + up.s +
+    "°，肩 2 从 " + anchor.e + "° 到 " + up.e + "°。停留 1.5 秒后放回。";
+  dom.runWarning.hidden = false;
+  dom.runWarning.textContent = "方向未标定，可能向下压纸。首次仅调一只肩 1°，如有顶紧立即断电。";
   dom.runDialog.returnValue = "cancel";
   dom.runDialog.onclose = () => {
-    if (dom.runDialog.returnValue === "write" && state.connected && (test || plan === state.plan)) {
-      void playPlan(test ? "test" : "write", plan);
+    if (dom.runDialog.returnValue === "write" && state.connected) {
+      void playPlan("test", plan);
     }
   };
   dom.runDialog.showModal();
 }
 
-async function playPlan(mode, plan) {
+async function playPlan(mode, plan, confirmed) {
   const simulate = mode === "simulate", test = mode === "test";
   if (state.playing || state.connecting || state.generating || state.activeStroke || !plan?.commands.length ||
       plan.error || (!simulate && !state.connected)) return;
+  if (!test) {
+    if (!placement || confirmed !== placement || placement.plan !== plan || placement.busy ||
+        placement.cancelled || placement.simulate !== simulate) return;
+    closePlacement();
+  } else if (placement) return;
   const run = { mode, cancelled: false };
   state.run = run;
   state.playing = true;
@@ -1261,6 +1391,8 @@ function init() {
     "speed", "speedOut", "stepSize", "stepSizeOut", "mirrorX", "invertReach",
     "resetCalibBtn", "commandBadge", "planPreview", "connectorWarning",
     "connectorWarningText", "progressLabel", "progressPercent", "progressFill",
+    "positionDialog", "positionMode", "positionHelp", "jogDirection", "jogBtn", "undoJogBtn",
+    "positionStatus", "positionRange", "positionWarning", "cancelPositionBtn", "confirmPositionBtn",
     "playBtn", "stopBtn", "serialNote", "penCaption", "simulateBtn",
     "sampleLineBtn", "sampleBoxBtn", "sampleTenBtn", "liftS", "liftE", "liftSOut", "liftEOut",
     "useLift", "testLiftBtn", "liftHint", "connectorLegend", "runDialog", "runSummary", "runWarning", "runTitle",
@@ -1306,9 +1438,18 @@ function init() {
     redrawCanvas();
   });
   dom.connectBtn.addEventListener("click", toggleConnection);
-  dom.playBtn.addEventListener("click", () => confirmMotion(false));
-  dom.simulateBtn.addEventListener("click", () => playPlan("simulate", state.plan));
-  dom.testLiftBtn.addEventListener("click", () => confirmMotion(true));
+  dom.playBtn.addEventListener("click", () => openPlacement(false));
+  dom.simulateBtn.addEventListener("click", () => openPlacement(true));
+  dom.jogDirection.addEventListener("change", renderPlacement);
+  dom.jogBtn.addEventListener("click", () => jogPen());
+  dom.undoJogBtn.addEventListener("click", () => jogPen(true));
+  dom.cancelPositionBtn.addEventListener("click", cancelPlacement);
+  dom.confirmPositionBtn.addEventListener("click", confirmPlacement);
+  dom.positionDialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    cancelPlacement();
+  });
+  dom.testLiftBtn.addEventListener("click", confirmLiftTest);
   dom.sampleLineBtn.addEventListener("click", () => loadSample("一"));
   dom.sampleTenBtn.addEventListener("click", () => loadSample("十"));
   dom.sampleBoxBtn.addEventListener("click", () => loadSample("口"));
@@ -1328,7 +1469,10 @@ function init() {
   window.addEventListener("keydown", event => {
     if (event.key === "Escape" && state.playing) void stopDrawing();
   });
-  window.addEventListener("pagehide", () => { if (state.playing) void stopDrawing(); });
+  window.addEventListener("pagehide", () => {
+    cancelPlacement();
+    if (state.playing) void stopDrawing();
+  });
   dom.stopBtn.addEventListener("click", stopDrawing);
 
   dom.firmwareBtn.addEventListener("click", () => dom.firmwareDialog.showModal());

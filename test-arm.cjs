@@ -15,6 +15,11 @@ const test = async () => {
     "testLiftBtn","useLift","progressFill","progressPercent","progressLabel","liftHint"]) {
     dom[id] = {...ui};
   }
+  for (const id of ["positionMode","positionHelp","jogDirection","jogBtn","undoJogBtn","positionStatus",
+    "positionRange","positionWarning","confirmPositionBtn","cancelPositionBtn"]) dom[id] = {...ui};
+  dom.positionDialog = {showModal(){ this.open=true; }, close(){ this.open=false; }};
+  const errors = [];
+  toast = msg => errors.push(msg);
   redrawCanvas = () => {};
   state.pose = { b:90, s:90, e:90 };
   state.connected = true;
@@ -44,23 +49,89 @@ const test = async () => {
     }
   };
   await playPlan("write",state.plan);
-  assert.equal(sent.length,6);
+  assert.equal(sent.length,0);
+  openPlacement(false);
+  assert.equal(dom.jogBtn.disabled,true);
+  assert.equal(sent.length,0);
+  dom.jogDirection.value="s-";
+  const jogging = jogPen();
+  await jogPen();
+  await confirmPlacement();
+  await jogging;
+  assert.deepEqual(sent,["M 90 89 90 650"]);
+  assert.equal(placement.plan.anchor.s,89);
+  await jogPen(true);
+  assert.equal(current.s,90);
+  dom.jogDirection.value="e+";
+  await jogPen();
+  assert.equal(current.e,91);
+  dom.jogDirection.value="s+"; // An untried selection must not replace the last actual step.
+  const writing = confirmPlacement();
+  await confirmPlacement();
+  await writing;
+  assert.equal(sent.length,9);
+  assert.equal(sent[3],"M 91 90 91 500");
   assert.equal(state.plan.anchor.b,96);
   assert.equal(state.plan.commands[0].b,97);
   assert.equal(state.plan.commands.at(-1).b,102);
-  const sim = playPlan("simulate",state.plan);
+  assert.equal(placement,null);
+  await confirmPlacement();
+  assert.equal(sent.length,9);
+
+  openPlacement(true);
+  await jogPen();
+  assert.equal(placement.pose.s,89);
+  assert.equal(state.pose.s,90);
+  const sim = confirmPlacement();
   await stopDrawing();
   await sim;
-  assert.equal(sent.length,6);
+  assert.equal(sent.length,9);
   assert.equal(dom.progressLabel.textContent,"模拟已停止");
+
+  openPlacement(false);
+  assert.equal(dom.jogDirection.value,"e+");
+  const pending = jogPen();
+  cancelPlacement();
+  await pending;
+  assert.equal(placement,null);
+  assert.equal(sent.length,9);
+  openPlacement(false);
+  for(let i=0;i<6;i++) await jogPen();
+  assert.equal(sent.length,14);
+  assert.equal(dom.jogBtn.disabled,true);
+  cancelPlacement();
+  assert.equal(state.plan.anchor.e,96);
+  assert.equal(placement,null);
+  openPlacement(false);
+  current.s++;
+  await confirmPlacement();
+  assert.equal(sent.length,14);
+  assert.match(errors.pop(),/起笔角度已变化/);
+
+  let stops=0;
+  serial.stop = async()=>{stops++;};
+  serial.sendLine = async line => {
+    sent.push(line);
+    cancelPlacement();
+    return {line:"STOP"};
+  };
+  openPlacement(false);
+  await jogPen();
+  assert.equal(placement,null);
+  assert.equal(stops,1);
+  assert.equal(sent.length,15);
+
   serial.sendLine = async line => {
     sent.push(line);
     await stopDrawing();
     return {line:"OK"};
   };
-  await playPlan("write",state.plan);
-  assert.equal(sent.length,7);
+  openPlacement(false);
+  await confirmPlacement();
+  assert.equal(sent.length,16);
+  assert.equal(sent.at(-1),"M 97 91 96 500");
   assert.match(dom.progressLabel.textContent,/已中止/);
+  assert.equal(errors.length,0);
   state.pose.b = 179;
   assert.match(buildPlan().error,/超出/);
   state.pose = {b:90,s:88,e:93};
@@ -79,7 +150,7 @@ const test = async () => {
   assert.equal(p.commands.at(-1).kind,"draw");
   state.pose.s = 180;
   assert.match(buildPlan().error,/超出/);
-  console.log("PASS: samples, start, repeat, simulation, stop race, limits, pen lift and landing.");
+  console.log("PASS: samples, per-job confirmation, jog, undo, limit, stale pose, cancellation, repeat, simulation, stop race, limits, pen lift and landing.");
 };
 vm.runInContext(script + "\n(" + test.toString() + ")()",context).catch(err => {
   console.error(err);
