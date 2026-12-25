@@ -1040,19 +1040,23 @@ class ArmSerial {
     const wanted = hardwarePose(target, CALIBRATION_DRIVER);
     this.stopRequested = false;
 
-    // 标定固件没有连续插值指令，只能逐关节选通道并按 5° 发送 +/-。
-    // 每一条都等待马达回显的真实角度，中途停止时不会继续下发剩余步数。
-    for (let index = 0; index < axes.length; index += 1) {
-      const key = axes[index];
-      let delta = wanted[key] - pose[key];
-      if (!delta) continue;
-      if (delta % CALIBRATION_DRIVER.angleStep !== 0) throw new Error("角度不是 5° 的整数倍");
-      await this.selectCalibrationJoint(index + 1);
-      while (delta) {
+    // 旧标定固件只能选轴后发送 +/-，而且单条指令会阻塞约 25 ms。
+    // 每个循环给仍需移动的各轴各发送一步，让 D9、D13、D11 交替连续前进，
+    // 而不是把一只肩全部走完才轮到另一只。每次都等待真实角度回显。
+    const deltas = axes.map(key => wanted[key] - pose[key]);
+    if (deltas.some(delta => delta % CALIBRATION_DRIVER.angleStep !== 0)) {
+      throw new Error("角度不是 5° 的整数倍");
+    }
+    while (axes.some(key => wanted[key] !== pose[key])) {
+      for (let index = 0; index < axes.length; index += 1) {
+        const key = axes[index];
+        const delta = wanted[key] - pose[key];
+        if (!delta) continue;
+        if (this.stopRequested) return { line: "STOP", pose: poseOf(pose) };
+        await this.selectCalibrationJoint(index + 1);
         if (this.stopRequested) return { line: "STOP", pose: poseOf(pose) };
         await this.nudgeCalibrationJoint(index + 1, delta > 0 ? "+" : "-");
         pose[key] = this.currentPose[key];
-        delta = wanted[key] - pose[key];
       }
     }
     return { line: this.stopRequested ? "STOP" : "OK", pose: poseOf(pose) };
@@ -1158,9 +1162,9 @@ function updateConnectionUI(connected, message = "") {
   dom.connectionState.classList.toggle("is-connected", connected);
   dom.connectionState.classList.toggle("is-error", !connected && Boolean(message) && message !== "机械臂未连接");
   const calibration = serial?.protocol === CALIBRATION_DRIVER.key;
-  dom.statusText.textContent = connected
+    dom.statusText.textContent = connected
     ? `机械臂已连接 · ${calibration
-      ? (serial?.supportsSync ? "IDE 9600 · 双肩同步" : "IDE 9600 · 5°步进")
+      ? (serial?.supportsSync ? "IDE 9600 · 三轴同步" : "IDE 9600 · 三轴交替步进")
       : "ArmStream 115200"}`
     : message || "机械臂未连接";
   dom.connectBtn.querySelector("span").textContent = connected ? "断开 USB 串口" : "连接 USB 串口";
@@ -1172,7 +1176,7 @@ function updateConnectionUI(connected, message = "") {
     dom.serialNote.textContent = calibration
       ? (serial?.supportsSync
         ? "已识别新版三舵机固件：9600，D9 底座、D13 右肩、D11 左肩。网页发出一条同步指令，三轴按同一进度移动，双肩同时启动、同时到达；急停会立即终止动作。"
-        : "已自动识别旧版 Arduino IDE 标定固件：9600，每步 5°，软限位 底座 25–155° / 肩 60–120° / 55–125°。旧固件只能逐关节移动；上传本页新版固件后才会双肩同步。")
+        : "已识别旧版 Arduino IDE 标定固件：9600，每步 5°。网页会让 D9 底座、D13 右肩、D11 左肩逐周期交替前进，两只肩不再等一只走完才动；上传本页新版固件可获得同一帧连续插值。")
       : "已识别 ArmStream 3：115200，1°步进。点“实机落笔”逐步调低笔尖，每次确认起点后才会写。";
   } else if (message && message !== "机械臂未连接") {
     dom.serialNote.classList.add("is-bad");
@@ -1207,8 +1211,8 @@ async function toggleConnection() {
     toast(
       serial.protocol === CALIBRATION_DRIVER.key
         ? (serial.supportsSync
-          ? "已连接新版三舵机固件（9600，双肩同步）。"
-          : "已连接旧版 Arduino IDE 标定固件（9600，只能逐关节 5°步进）。")
+          ? "已连接新版三舵机固件（9600，三轴同帧同步）。"
+          : "已连接旧版三舵机固件（9600，三轴交替 5°步进）。")
         : "已连接 ArmStream 3（115200，1°步进）。",
       "success",
     );

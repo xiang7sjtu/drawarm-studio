@@ -283,7 +283,7 @@ const test = async () => {
   assert.equal(serial.protocol, "calibration");
   assert.equal(calibrationPort.baudRate, 9600);
   assert.equal(serial.supportsSync, false);
-  assert.equal(dom.statusText.textContent, "机械臂已连接 · IDE 9600 · 5°步进");
+  assert.equal(dom.statusText.textContent, "机械臂已连接 · IDE 9600 · 三轴交替步进");
   loadSample("一",false);
   assert(state.plan.commands.length > 0);
   assert(state.plan.commands.every(c => validPose(c, CALIBRATION_DRIVER)));
@@ -291,6 +291,10 @@ const test = async () => {
   const moved = await serial.moveTo({b:95,s:100,e:85,durationMs:650});
   assert.equal(moved.line,"OK");
   assert.deepEqual(moved.pose,{b:95,s:100,e:85});
+  assert.deepEqual(calibrationPort.rawLines, [
+    "p",
+    "1", "+", "2", "+", "3", "-", "2", "+",
+  ], "旧固件下三个轴也必须在同一批周期内交替前进，不能一次走完一整只肩");
   assert.deepEqual(await serial.queryPose(),{b:95,s:100,e:85});
   for (const pin of [9, 10, 11, 12, 13]) {
     assert.equal(await serial.testPin(pin), "TEST DONE D" + pin);
@@ -306,7 +310,7 @@ const test = async () => {
   assert.equal(serial.protocol, "calibration");
   assert.equal(syncPort.baudRate, 9600);
   assert.equal(serial.supportsSync, true);
-  assert.equal(dom.statusText.textContent, "机械臂已连接 · IDE 9600 · 双肩同步");
+  assert.equal(dom.statusText.textContent, "机械臂已连接 · IDE 9600 · 三轴同步");
   const syncMoved = await serial.moveTo({b:95,s:105,e:85,durationMs:650});
   assert.equal(syncMoved.line, "OK");
   assert.deepEqual(syncMoved.pose, {b:95,s:105,e:85});
@@ -349,7 +353,7 @@ const test = async () => {
   assert.deepEqual(streamPort.testedPins, [13]);
   await serial.disconnect();
 
-  console.log("PASS: samples, placement, jog, cancellation, lift, old 9600 5-degree fallback, new 9600 single-command D9/D13/D11 sync plus STOP, D9-D13 servo-pin tests, ArmStream 115200 fallback.");
+  console.log("PASS: samples, placement, jog, cancellation, lift, old 9600 interleaved three-axis fallback, new 9600 single-command D9/D13/D11 same-frame sync plus STOP, D9-D13 servo-pin tests, ArmStream 115200 fallback.");
 };
 vm.runInContext(script + "\n(" + test.toString() + ")()",context).catch(err => {
   console.error(err);
