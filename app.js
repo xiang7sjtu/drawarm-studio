@@ -4,6 +4,21 @@ const CANVAS_SIZE = 900;
 const HOME_POSE = { b: 90, s: 90, e: 90 };
 const SERVO_MIN = 0;
 const SERVO_MAX = 180;
+const STREAM_DRIVER = {
+  key: "stream",
+  name: "ArmStream 3",
+  baudRate: 115200,
+  angleStep: 1,
+  limits: { b: [0, 180], s: [0, 180], e: [0, 180] },
+};
+// 工作区里现有的 Arduino IDE 标定程序：9600 baud，每按一次 +/- 改变 5°。
+const CALIBRATION_DRIVER = {
+  key: "calibration",
+  name: "Arduino IDE 标定固件",
+  baudRate: 9600,
+  angleStep: 5,
+  limits: { b: [25, 155], s: [60, 120], e: [55, 125] },
+};
 const DEFAULT_CALIB = {
   // 每次按控制器上一次指令角度定位。
   charSize: 200,
@@ -294,8 +309,22 @@ function resampleStroke(points, maxSpacing) {
 const axes = ["b", "s", "e"];
 function poseOf(p) { return { b: p.b, s: p.s, e: p.e }; }
 function samePose(a, b) { return axes.every(k => a[k] === b[k]); }
-function validPose(p) {
-  return axes.every(k => Number.isInteger(p[k]) && p[k] >= SERVO_MIN && p[k] <= SERVO_MAX);
+function activeDriver() {
+  return serial?.protocol === CALIBRATION_DRIVER.key ? CALIBRATION_DRIVER : STREAM_DRIVER;
+}
+function validPose(p, driver = activeDriver()) {
+  return axes.every(k => {
+    const [low, high] = driver.limits[k];
+    return Number.isInteger(p[k]) && p[k] >= low && p[k] <= high &&
+      (driver.angleStep === 1 || p[k] % driver.angleStep === 0);
+  });
+}
+function hardwarePose(p, driver = activeDriver()) {
+  if (driver.angleStep === 1) return poseOf(p);
+  return Object.fromEntries(axes.map(k => {
+    const [low, high] = driver.limits[k];
+    return [k, clamp(Math.round(p[k] / driver.angleStep) * driver.angleStep, low, high)];
+  }));
 }
 
 function mapPointToPose(point, start = state.strokes[0]?.[0] || point, anchor = state.pose || HOME_POSE) {
@@ -324,6 +353,8 @@ function buildPlan(origin = state.pose || HOME_POSE) {
   if (!start) return plan;
   let last = { ...start, ...anchor };
   function append(p, kind, air = false) {
+    // 标定固件只有 5° 步进和较窄的软限位；预览和实际发送必须使用同一组角度。
+    p = hardwarePose(p);
     if (!validPose(p)) plan.error = "轨迹超出 0–180°，请缩小字形或调整方向。";
     if (samePose(p, last)) {
       if (kind === "draw" && last.kind === "draw") {
@@ -377,6 +408,7 @@ function describeRange(plan) {
 function updatePlanPreview() {
   const plan = state.plan;
   const count = plan.commands.length, gaps = plan.connectors.length;
+  const driver = activeDriver();
   dom.commandBadge.textContent = count + " 条指令";
   dom.strokeCount.textContent = state.strokes.length;
   dom.pointCount.textContent = plan.start ? count + 1 : 0;
@@ -392,6 +424,7 @@ function updatePlanPreview() {
   document.body.classList.toggle("lift-active", plan.useLift);
   const rows = [
     ["起笔角度", axes.map(k => plan.anchor[k] + "°").join(" / ")],
+    ["执行方式", driver.name + " · " + driver.baudRate + " · " + driver.angleStep + "°步进"],
     ["字形缩放", state.calib.charSize + "%"],
     ["笔画间移动", gaps ? (plan.useLift ? "抬笔 " : "贴纸 ") + gaps + " 次" : "无"],
     ["结束动作", "停在末笔"],
@@ -699,6 +732,10 @@ class ArmSerial {
     this.connected = false;
     this.decoder = new TextDecoder();
     this.sawReady = false;
+    this.protocol = null;
+    this.currentPose = null;
+    this.stopRequested = false;
+    this.linkId = 0;
   }
 
   static isSupported() {
@@ -725,76 +762,152 @@ class ArmSerial {
     }
     try {
       this.port = await navigator.serial.requestPort();
-      this.sawReady = false;
-      await this.port.open({ baudRate: 115200 });
-      this.writer = this.port.writable.getWriter();
-      this.reader = this.port.readable.getReader();
-      this.readLoop();
+      this.protocol = null;
+      this.currentPose = null;
+      this.stopRequested = false;
+      let calibrationError = null;
+      let pose = null;
 
-      // Uno 打开串口时通常会复位。不要只发一次 PING，否则很容易正好撞上
-      // bootloader 启动阶段，随后一直等不到 PONG。
-      await delay(900);
-      let lastError = null;
-      let firmwareReplied = false;
-      for (let attempt = 0; attempt < 8; attempt += 1) {
-        if (this.sawReady) {
-          firmwareReplied = true;
-          break;
-        }
-        try {
-          const reply = await this.sendLine("P", ["PONG", "READY"], 1200);
-          if (reply.line.startsWith("PONG") || reply.line.startsWith("READY")) {
-            firmwareReplied = true;
-            break;
-          }
-        } catch (error) {
-          lastError = error;
-          await delay(450);
-        }
-      }
-      if (!firmwareReplied) {
-        throw new Error(
-          `未收到 ArmStream 固件响应${lastError ? `（${lastError.message}）` : ""}。请确认已上传 output/ArmStream/ArmStream.ino（115200），并关闭 Arduino IDE 的串口监视器。`,
-        );
-      }
-
-      // 新固件支持 L 指令。旧固件会返回 ERR，或仍把角度截回旧限位。
-      let limitsReply;
+      // 先识别 Arduino IDE 里正在运行的标定程序。它会回显 J1/J2/J3 角度，
+      // 所以不需要用户为了用网页而重新烧录固件。
       try {
-        limitsReply = await this.sendLine("L", ["LIMITS"], 1600);
+        pose = await this.tryCalibrationFirmware();
+        this.protocol = CALIBRATION_DRIVER.key;
       } catch (error) {
-        throw new Error(`Arduino 仍在运行旧固件（${error.message}）。请重新上传最新版 output/ArmStream/ArmStream.ino。`);
+        calibrationError = error;
       }
-      const limits = limitsReply.line.split(/\s+/).slice(1).map(Number);
-      if (limits.length < 6 || limits[1] < SERVO_MAX || limits[3] < SERVO_MAX || limits[5] < SERVO_MAX) {
-        throw new Error("Arduino 固件尚未开放 0–180° 全行程，请重新上传最新版 ArmStream.ino。");
+
+      if (!pose) {
+        const port = this.port;
+        await this.closeResources(true);
+        this.port = port;
+        try {
+          pose = await this.connectStreamFirmware();
+          this.protocol = STREAM_DRIVER.key;
+        } catch (streamError) {
+          const specific = /旧固件|全行程|起笔角度/.test(streamError.message || "");
+          if (specific) throw streamError;
+          const detail = [calibrationError?.message, streamError?.message].filter(Boolean).join("；");
+          throw new Error(
+            "自动识别未完成：已尝试 Arduino IDE 标定固件（9600）和 ArmStream 3（115200）。" +
+            (detail ? `串口结果：${detail}` : "请重新插好 USB 后再连接。"),
+          );
+        }
       }
-      try {
-        state.pose = await this.queryPose();
-      } catch {
-        throw new Error("无法读取起笔角度。请在“首次准备”下载并上传 ArmStream 3。");
-      }
+
+      this.currentPose = pose;
+      state.pose = pose;
       this.setState(true, "已连接");
-      return;
+      return pose;
     } catch (error) {
-      // 关键：连接失败也必须释放 COM 口，否则 Arduino IDE 随后会报
-      // “cannot open port COMx / Access is denied”。
+      // 连接失败也必须释放 COM 口，否则 Arduino IDE 随后会报 Access is denied。
       this.rejectPending(error);
       await this.closeResources();
+      this.protocol = null;
+      this.currentPose = null;
       this.setState(false);
       throw error;
     }
   }
 
+  async openLink(baudRate) {
+    const linkId = ++this.linkId;
+    this.decoder = new TextDecoder();
+    await this.port.open({ baudRate });
+    this.writer = this.port.writable.getWriter();
+    this.reader = this.port.readable.getReader();
+    void this.readLoop(linkId);
+  }
+
+  async tryCalibrationFirmware() {
+    await this.openLink(CALIBRATION_DRIVER.baudRate);
+    await delay(700);
+    let lastError = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        return await this.queryCalibrationPose(1500);
+      } catch (error) {
+        lastError = error;
+        await delay(250);
+      }
+    }
+    throw lastError || new Error("标定固件无回复");
+  }
+
+  async connectStreamFirmware() {
+    await this.openLink(STREAM_DRIVER.baudRate);
+    this.sawReady = false;
+
+    // Uno 打开串口时通常会复位。重试以避开 bootloader 启动阶段。
+    await delay(900);
+    let lastError = null;
+    let firmwareReplied = false;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      if (this.sawReady) {
+        firmwareReplied = true;
+        break;
+      }
+      try {
+        const reply = await this.sendLine("P", ["PONG", "READY"], 1200);
+        if (reply.line.startsWith("PONG") || reply.line.startsWith("READY")) {
+          firmwareReplied = true;
+          break;
+        }
+      } catch (error) {
+        lastError = error;
+        await delay(450);
+      }
+    }
+    if (!firmwareReplied) {
+      throw new Error(`115200 无回复${lastError ? `（${lastError.message}）` : ""}`);
+    }
+
+    // 新固件支持 L 指令。旧固件会返回 ERR，或仍把角度截回旧限位。
+    let limitsReply;
+    try {
+      limitsReply = await this.sendLine("L", ["LIMITS"], 1600);
+    } catch (error) {
+      throw new Error(`ArmStream 固件版本不匹配（${error.message}）。`);
+    }
+    const limits = limitsReply.line.split(/\s+/).slice(1).map(Number);
+    if (limits.length < 6 || limits[1] < SERVO_MAX || limits[3] < SERVO_MAX || limits[5] < SERVO_MAX) {
+      throw new Error("ArmStream 固件尚未开放 0–180° 全行程。");
+    }
+    try {
+      return await this.queryPose();
+    } catch {
+      throw new Error("ArmStream 未能返回当前角度。");
+    }
+  }
+
+  async queryCalibrationPose(timeoutMs = 1800) {
+    // 标定程序的 p 指令会输出完整状态，以最后一排横线作为结束标记。
+    const { lines } = await this.sendLine("p", [line => /^-{20,}$/.test(line)], timeoutMs);
+    const values = {};
+    for (const line of lines) {
+      const match = line.match(/^J([123])\b.*?:\s*(\d+)\s+deg/i);
+      if (match) values[Number(match[1])] = Number(match[2]);
+    }
+    const pose = { b: values[1], s: values[2], e: values[3] };
+    if (!axes.every(k => Number.isFinite(pose[k])) || !validPose(pose, CALIBRATION_DRIVER)) {
+      throw new Error("未读到 J1/J2/J3 角度");
+    }
+    this.currentPose = pose;
+    return pose;
+  }
+
   async queryPose() {
+    if (this.protocol === CALIBRATION_DRIVER.key) return this.queryCalibrationPose();
     const { line } = await this.sendLine("Q", ["POSE"], 1800);
     if (!/^POSE \d+ \d+ \d+$/.test(line)) throw new Error("角度回复不完整");
     const [, b, s, e] = line.split(" ").map(Number);
-    if (!validPose({ b, s, e })) throw new Error("角度超限");
-    return { b, s, e };
+    const pose = { b, s, e };
+    if (!validPose(pose)) throw new Error("角度超限");
+    this.currentPose = pose;
+    return pose;
   }
 
-  async readLoop() {
+  async readLoop(linkId = this.linkId) {
     let buffer = "";
     try {
       while (true) {
@@ -809,7 +922,7 @@ class ArmSerial {
         }
       }
     } catch (error) {
-      if (this.connected) {
+      if (linkId === this.linkId && this.connected) {
         this.rejectPending(new Error(`串口读取中断：${error.message}`));
         this.setState(false, "连接中断");
         await this.closeResources();
@@ -829,19 +942,22 @@ class ArmSerial {
     }
     if (!this.pending) return;
     const pending = this.pending;
-    const matched = pending.expected.some((token) => line === token || line.startsWith(`${token} `));
+    pending.lines.push(line);
+    const matched = pending.expected.some((token) => typeof token === "function"
+      ? token(line)
+      : line === token || line.startsWith(`${token} `));
     if (matched) {
       window.clearTimeout(pending.timer);
       this.pending = null;
-      pending.resolve({ line });
+      pending.resolve({ line, lines: pending.lines });
     } else if (line === "ERR") {
       window.clearTimeout(pending.timer);
       this.pending = null;
       pending.reject(new Error("Arduino 返回 ERR"));
-    } else if (line === "STOP" && !pending.expected.includes("STOP")) {
+    } else if (line === "STOP" && !pending.expected.some(token => token === "STOP")) {
       window.clearTimeout(pending.timer);
       this.pending = null;
-      pending.resolve({ line });
+      pending.resolve({ line, lines: pending.lines });
     }
   }
 
@@ -860,7 +976,7 @@ class ArmSerial {
         if (this.pending) this.pending = null;
         reject(new Error("等待 Arduino 响应超时"));
       }, timeoutMs);
-      this.pending = { expected, resolve, reject, timer };
+      this.pending = { expected, resolve, reject, timer, lines: [] };
     });
   }
 
@@ -876,8 +992,67 @@ class ArmSerial {
     return waiter;
   }
 
+  async selectCalibrationJoint(index) {
+    await this.sendLine(
+      String(index),
+      [line => new RegExp(`J${index}\\s*$`).test(line)],
+      1200,
+    );
+  }
+
+  async nudgeCalibrationJoint(index, direction) {
+    const reply = await this.sendLine(
+      direction,
+      [line => new RegExp(`^J${index}\\s*->\\s*\\d+\\s+deg`).test(line)],
+      1200,
+    );
+    const match = reply.line.match(/^J([123])\s*->\s*(\d+)\s+deg/);
+    if (!match || Number(match[1]) !== index) throw new Error("马达角度回执不完整");
+    this.currentPose[axes[index - 1]] = Number(match[2]);
+  }
+
+  async moveCalibration(target) {
+    if (!this.currentPose) this.currentPose = await this.queryCalibrationPose();
+    const pose = poseOf(this.currentPose);
+    const wanted = hardwarePose(target, CALIBRATION_DRIVER);
+    this.stopRequested = false;
+
+    // 标定固件没有连续插值指令，只能逐关节选通道并按 5° 发送 +/-。
+    // 每一条都等待马达回显的真实角度，中途停止时不会继续下发剩余步数。
+    for (let index = 0; index < axes.length; index += 1) {
+      const key = axes[index];
+      let delta = wanted[key] - pose[key];
+      if (!delta) continue;
+      if (delta % CALIBRATION_DRIVER.angleStep !== 0) throw new Error("角度不是 5° 的整数倍");
+      await this.selectCalibrationJoint(index + 1);
+      while (delta) {
+        if (this.stopRequested) return { line: "STOP", pose: poseOf(pose) };
+        await this.nudgeCalibrationJoint(index + 1, delta > 0 ? "+" : "-");
+        pose[key] = this.currentPose[key];
+        delta = wanted[key] - pose[key];
+      }
+    }
+    return { line: this.stopRequested ? "STOP" : "OK", pose: poseOf(pose) };
+  }
+
+  async moveTo(command) {
+    if (this.protocol === CALIBRATION_DRIVER.key) return this.moveCalibration(command);
+    const reply = await this.sendLine(
+      "M " + [command.b, command.s, command.e, command.durationMs].join(" "),
+      ["OK", "STOP"],
+      command.durationMs + 2000,
+    );
+    if (reply.line === "OK") this.currentPose = poseOf(command);
+    return { line: reply.line, pose: this.currentPose || poseOf(command) };
+  }
+
   async stop() {
     if (!this.writer) return;
+    if (this.protocol === CALIBRATION_DRIVER.key) {
+      // 标定程序每次 +/- 都立即完成，没有长动作可取消；此标志会截断尚未发送的后续 5° 步。
+      this.stopRequested = true;
+      return;
+    }
     try {
       await this.writeRaw("S\n");
     } catch (_) {
@@ -892,11 +1067,14 @@ class ArmSerial {
       await this.closeResources();
     } finally {
       this.rejectPending(new Error("连接已断开"));
+      this.protocol = null;
+      this.currentPose = null;
+      this.stopRequested = false;
       this.setState(false);
     }
   }
 
-  async closeResources() {
+  async closeResources(keepPort = false) {
     try {
       if (this.reader) await this.reader.cancel().catch(() => {});
     } catch (_) {
@@ -919,26 +1097,34 @@ class ArmSerial {
     }
     this.reader = null;
     this.writer = null;
-    this.port = null;
+    if (!keepPort) this.port = null;
   }
 }
 
 function updateConnectionUI(connected, message = "") {
+  const driver = activeDriver();
   dom.connectionState.classList.toggle("is-connected", connected);
   dom.connectionState.classList.toggle("is-error", !connected && Boolean(message) && message !== "机械臂未连接");
-  dom.statusText.textContent = connected ? "机械臂已连接 · 115200" : message || "机械臂未连接";
+  dom.statusText.textContent = connected
+    ? `机械臂已连接 · ${serial?.protocol === CALIBRATION_DRIVER.key ? "IDE 9600" : "ArmStream 115200"}`
+    : message || "机械臂未连接";
   dom.connectBtn.querySelector("span").textContent = connected ? "断开 USB 串口" : "连接 USB 串口";
   dom.connectBtn.classList.toggle("btn-dark", !connected);
   dom.connectBtn.classList.toggle("btn-secondary", connected);
   dom.serialNote.classList.toggle("is-good", connected);
   dom.serialNote.classList.remove("is-bad");
   if (connected) {
-    dom.serialNote.textContent = "点“实机落笔”逐步调低笔尖，每次确认起点后才会写。移开纸再断开或重连 USB。";
+    dom.serialNote.textContent = serial?.protocol === CALIBRATION_DRIVER.key
+      ? "已自动识别 Arduino IDE 标定固件：9600，每步 5°，软限位 底座 25–155° / 肩 60–120° / 55–125°。急停会截断尚未发送的步数。"
+      : "已识别 ArmStream 3：115200，1°步进。点“实机落笔”逐步调低笔尖，每次确认起点后才会写。";
   } else if (message && message !== "机械臂未连接") {
     dom.serialNote.classList.add("is-bad");
     dom.serialNote.textContent = message;
   } else {
     dom.serialNote.textContent = "模拟不驱动舵机。请先让笔尖离纸，再用电脑 Chrome 或 Edge 连接 USB，复位可能回中。";
+  }
+  for (const id of ["liftS", "liftE"]) {
+    if (dom[id]) dom[id].step = String(driver.angleStep);
   }
 }
 
@@ -961,7 +1147,12 @@ async function toggleConnection() {
   syncButtons();
   try {
     await serial.connect();
-    toast("USB 串口已连接，可以开始绘制。", "success");
+    toast(
+      serial.protocol === CALIBRATION_DRIVER.key
+        ? "已连接 Arduino IDE 标定固件（9600，5°步进）。"
+        : "已连接 ArmStream 3（115200，1°步进）。",
+      "success",
+    );
   } catch (error) {
     serial.setState(false, error.message || "连接失败");
     toast(`连接失败：${error.message || error}`, "error", 5000);
@@ -1011,9 +1202,10 @@ function openPlacement(simulate) {
   placement = { simulate, pose: poseOf(state.plan.anchor), source: state.plan, plan: state.plan,
     history: [], busy: false, moving: false, cancelled: false };
   dom.positionMode.textContent = simulate ? "模拟 · 不动实机" : "实机 · 手离开连杆";
+  const step = activeDriver().angleStep;
   dom.positionHelp.textContent = simulate
     ? "模拟只改变屏幕上的角度。可试降一步，也可以直接确认预览笔迹。"
-    : "已贴纸可直接确认。否则选一只肩，每次只动 1°，停住看笔尖。方向反了就撤回换向。看不出变化时先停止，别连续点。";
+    : `已贴纸可直接确认。否则选一只肩，每次只动 ${step}°，停住看笔尖。方向反了就撤回换向。看不出变化时先停止，别连续点。`;
   dom.jogDirection.value = simulate ? "s-" : lastDirection;
   dom.confirmPositionBtn.textContent = simulate ? "确认起点并模拟" : "确认起点并写字";
   syncButtons();
@@ -1025,7 +1217,8 @@ function nextStep(p) {
   const d = dom.jogDirection.value;
   if (!/^[se][+-]$/.test(d) || p.history.length >= STEP_LIMIT) return null;
   const target = poseOf(p.pose);
-  target[d[0]] += d[1] === "+" ? 1 : -1;
+  const step = p.simulate && !state.connected ? STREAM_DRIVER.angleStep : activeDriver().angleStep;
+  target[d[0]] += d[1] === "+" ? step : -step;
   return validPose(target) ? target : null;
 }
 
@@ -1087,7 +1280,7 @@ async function jogPen(undo = false) {
       if (!samePose(before, p.pose)) throw new Error("起点已变化，请重新调笔");
       if (p.cancelled) return;
       p.moving = true;
-      const reply = await serial.sendLine("M " + [target.b, target.s, target.e, 650].join(" "), ["OK", "STOP"], 2650);
+      const reply = await serial.moveTo({ ...target, durationMs: 650 });
       p.moving = false;
       if (placement !== p || !state.connected) return;
       const after = await serial.queryPose();
@@ -1095,7 +1288,7 @@ async function jogPen(undo = false) {
       state.pose = after;
       if (reply.line !== "OK") p.cancelled = true;
       if (p.cancelled) return;
-      if (!samePose(after, target)) throw new Error("微调角度不符，请检查笔位");
+      if (!samePose(after, hardwarePose(target))) throw new Error("微调角度不符，请检查笔位");
     }
     if (placement !== p || p.cancelled) return;
     if (undo) p.history.pop();
@@ -1134,8 +1327,9 @@ function confirmLiftTest() {
   if (placement || state.playing || !state.connected || !state.pose || state.activeStroke) return;
   const { s, e } = state.lift;
   const anchor = poseOf(state.pose);
-  const up = { ...anchor, s: anchor.s + s, e: anchor.e + e };
+  const up = hardwarePose({ ...anchor, s: anchor.s + s, e: anchor.e + e });
   if (!validPose(up) || (!s && !e)) return toast("请选择有效的微调角度。", "error");
+  if (samePose(up, anchor)) return toast(`当前固件每步 ${activeDriver().angleStep}°，请调大试抬幅度。`, "error");
   const plan = { anchor, commands: [
     { ...up, durationMs: 700, kind: "lift" },
     { ...anchor, durationMs: 700, kind: "lower" },
@@ -1143,7 +1337,7 @@ function confirmLiftTest() {
   dom.runSummary.textContent = "底座保持不动。肩 1 从 " + anchor.s + "° 到 " + up.s +
     "°，肩 2 从 " + anchor.e + "° 到 " + up.e + "°。停留 1.5 秒后放回。";
   dom.runWarning.hidden = false;
-  dom.runWarning.textContent = "方向未标定，可能向下压纸。首次仅调一只肩 1°，如有顶紧立即断电。";
+  dom.runWarning.textContent = `方向未标定，可能向下压纸。首次仅调一只肩 ${activeDriver().angleStep}°，如有顶紧立即断电。`;
   dom.runDialog.returnValue = "cancel";
   dom.runDialog.onclose = () => {
     if (dom.runDialog.returnValue === "write" && state.connected) {
@@ -1191,9 +1385,9 @@ async function playPlan(mode, plan, confirmed) {
         });
       } else {
         if (!state.connected) throw new Error("串口已断开");
-        const r = await serial.sendLine("M " + [cmd.b,cmd.s,cmd.e,cmd.durationMs].join(" "), ["OK","STOP"], cmd.durationMs + 2000);
+        const r = await serial.moveTo(cmd);
         if (r.line !== "OK") run.cancelled = true;
-        else state.pose = poseOf(cmd);
+        else state.pose = r.pose;
       }
       if (run.cancelled) break;
       completed++;

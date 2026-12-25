@@ -2,8 +2,9 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const assert = require("node:assert/strict");
 const context = vm.createContext({
-  window: { addEventListener() {}, isSecureContext: true },
+  window: { addEventListener() {}, isSecureContext: true, setTimeout, clearTimeout },
   navigator: {serial:{}}, setTimeout, clearTimeout, TextDecoder, TextEncoder,
+  ReadableStream, WritableStream,
   document: { body:{classList:{toggle(){}}}, querySelectorAll:()=>[] },
   assert, console,
 });
@@ -41,11 +42,11 @@ const test = async () => {
   const sent = [];
   serial = {
     queryPose: async()=>poseOf(current), stop: async()=>{},
-    async sendLine(line) {
+    async moveTo(command) {
+      const line = "M " + [command.b, command.s, command.e, command.durationMs].join(" ");
       sent.push(line);
-      const [,b,s,e] = line.split(" ").map(Number);
-      current = { b,s,e };
-      return {line:"OK"};
+      current = poseOf(command);
+      return {line:"OK", pose:poseOf(current)};
     }
   };
   await playPlan("write",state.plan);
@@ -110,10 +111,11 @@ const test = async () => {
 
   let stops=0;
   serial.stop = async()=>{stops++;};
-  serial.sendLine = async line => {
+  serial.moveTo = async command => {
+    const line = "M " + [command.b, command.s, command.e, command.durationMs].join(" ");
     sent.push(line);
     cancelPlacement();
-    return {line:"STOP"};
+    return {line:"STOP", pose:poseOf(current)};
   };
   openPlacement(false);
   await jogPen();
@@ -121,10 +123,11 @@ const test = async () => {
   assert.equal(stops,1);
   assert.equal(sent.length,15);
 
-  serial.sendLine = async line => {
+  serial.moveTo = async command => {
+    const line = "M " + [command.b, command.s, command.e, command.durationMs].join(" ");
     sent.push(line);
     await stopDrawing();
-    return {line:"OK"};
+    return {line:"OK", pose:poseOf(current)};
   };
   openPlacement(false);
   await confirmPlacement();
@@ -150,7 +153,101 @@ const test = async () => {
   assert.equal(p.commands.at(-1).kind,"draw");
   state.pose.s = 180;
   assert.match(buildPlan().error,/超出/);
-  console.log("PASS: samples, per-job confirmation, jog, undo, limit, stale pose, cancellation, repeat, simulation, stop race, limits, pen lift and landing.");
+
+  for (const id of ["connectionState","statusText","serialNote","liftS","liftE"]) dom[id] = {...ui};
+  for (const id of ["connectionState","serialNote"]) {
+    dom[id].classList = {toggle(){}, add(){}, remove(){}};
+  }
+  dom.connectBtn.querySelector = () => ({});
+  dom.runDialog = {open:false, close(){this.open=false;}};
+  delay = async () => {};
+
+  function makePort(kind) {
+    let controller;
+    let selected = 1;
+    let angles = [90, 90, 90];
+    let baudRate = null;
+    const send = text => controller.enqueue(new TextEncoder().encode(text + "\r\n"));
+    return {
+      get baudRate() { return baudRate; },
+      get angles() { return angles; },
+      async open(options) {
+        baudRate = options.baudRate;
+        this.readable = new ReadableStream({ start(value) { controller = value; } });
+        this.writable = new WritableStream({
+          write(chunk) {
+            const input = new TextDecoder().decode(chunk).trim();
+            if (kind === "calibration") {
+              if (baudRate !== 9600) return;
+              if (input === "p") {
+                send("---------------- 当前状态 ----------------");
+                send("J1 底座回转  D9 : " + angles[0] + " deg   安全范围 25..155   HOME 90");
+                send("J2 肩部主抬 D10: " + angles[1] + " deg   安全范围 60..120   HOME 90");
+                send("J3 肘部连杆 D11: " + angles[2] + " deg   安全范围 55..125   HOME 90");
+                send("-----------------------------------------");
+              } else if (/^[123]$/.test(input)) {
+                selected = Number(input);
+                send("已选中 J" + selected);
+              } else if (input === "+" || input === "-") {
+                angles[selected - 1] += input === "+" ? 5 : -5;
+                send("J" + selected + " -> " + angles[selected - 1] + " deg  (软限位)");
+              }
+              return;
+            }
+            if (baudRate !== 115200) {
+              send("ERR");
+            } else if (input === "P") {
+              send("PONG 3");
+            } else if (input === "L") {
+              send("LIMITS 0 180 0 180 0 180");
+            } else if (input === "Q") {
+              send("POSE " + angles.join(" "));
+            } else if (input.startsWith("M ")) {
+              angles = input.split(/\s+/).slice(1, 4).map(Number);
+              send("OK");
+            }
+          }
+        });
+      },
+      async close() {
+        try { controller.close(); } catch (_) {}
+      }
+    };
+  }
+
+  const calibrationPort = makePort("calibration");
+  navigator.serial = {requestPort: async () => calibrationPort};
+  serial = new ArmSerial();
+  state.playing = false;
+  state.connected = false;
+  state.pose = null;
+  state.lift = {s:0,e:0,tested:false,enabled:false};
+  assert.deepEqual(await serial.connect(), {b:90,s:90,e:90});
+  assert.equal(serial.protocol, "calibration");
+  assert.equal(calibrationPort.baudRate, 9600);
+  assert.equal(dom.statusText.textContent, "机械臂已连接 · IDE 9600");
+  loadSample("一",false);
+  assert(state.plan.commands.length > 0);
+  assert(state.plan.commands.every(c => validPose(c, CALIBRATION_DRIVER)));
+  assert(state.plan.commands.every(c => axes.every(k => c[k] % 5 === 0)));
+  const moved = await serial.moveTo({b:95,s:100,e:85,durationMs:650});
+  assert.equal(moved.line,"OK");
+  assert.deepEqual(moved.pose,{b:95,s:100,e:85});
+  assert.deepEqual(await serial.queryPose(),{b:95,s:100,e:85});
+  await serial.disconnect();
+
+  const streamPort = makePort("stream");
+  navigator.serial = {requestPort: async () => streamPort};
+  serial = new ArmSerial();
+  assert.deepEqual(await serial.connect(), {b:90,s:90,e:90});
+  assert.equal(serial.protocol, "stream");
+  assert.equal(streamPort.baudRate, 115200);
+  const streamMove = await serial.moveTo({b:91,s:90,e:90,durationMs:500});
+  assert.equal(streamMove.line,"OK");
+  assert.deepEqual(streamMove.pose,{b:91,s:90,e:90});
+  await serial.disconnect();
+
+  console.log("PASS: samples, placement, jog, cancellation, lift, Arduino IDE 9600 auto-detection and 5-degree moves, ArmStream 115200 fallback.");
 };
 vm.runInContext(script + "\n(" + test.toString() + ")()",context).catch(err => {
   console.error(err);

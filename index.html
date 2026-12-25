@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>笔画工坊 · DrawArm Studio</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="styles.css?v=pen4">
+  <link rel="stylesheet" href="styles.css?v=pen5">
 </head>
 <body>
   <div class="app-shell">
@@ -25,7 +25,7 @@
         </div>
         <button class="btn btn-secondary" id="firmwareBtn" type="button">
           <i data-lucide="cpu"></i>
-          <span>首次准备</span>
+          <span>连接说明</span>
         </button>
         <button class="btn btn-dark" id="connectBtn" type="button">
           <i data-lucide="usb"></i>
@@ -73,7 +73,7 @@
           </div>
           <div class="test-kit">
             <h3>小幅试笔</h3>
-            <p>选字后先调笔高，确认起点再写。“一”约 3 秒，底座转 6°。</p>
+            <p>选字后先调笔高，确认起点再写。“一”适合小幅试笔。</p>
             <div class="samples">
               <button class="btn btn-secondary" id="sampleLineBtn" type="button">一</button>
               <button class="btn btn-secondary" id="sampleTenBtn" type="button">十</button>
@@ -120,7 +120,7 @@
         <details class="lift-box" id="liftBox">
           <summary>双肩抬笔调试</summary>
           <p>先连接 USB，再让笔尖轻触废纸。仅在两只舵机驱动不同连杆时试调。不要用手硬掰通电的舵机。</p>
-          <p>第一次只改一只肩 1°。若压纸就立即急停，恢复后换方向。试抬会停留 1.5 秒，再回到原角度。</p>
+          <p>第一次只改一只肩一步。网页会按已识别固件使用 1° 或 5°步进。若压纸就立即急停，恢复后换方向。</p>
           <label for="liftS">肩 1 · D10 <output id="liftSOut">0°</output></label>
           <input id="liftS" type="range" min="-5" max="5" value="0" step="1">
           <label for="liftE">肩 2 · D11 <output id="liftEOut">0°</output></label>
@@ -299,10 +299,10 @@
       <div class="position-controls">
         <select id="jogDirection" aria-label="肩部调节方向">
           <option value="">选择试降方向</option>
-          <option value="s-">肩 1 · D10 −1°</option>
-          <option value="s+">肩 1 · D10 +1°</option>
-          <option value="e-">肩 2 · D11 −1°</option>
-          <option value="e+">肩 2 · D11 +1°</option>
+          <option value="s-">肩 1 · D10 减小一步</option>
+          <option value="s+">肩 1 · D10 增加一步</option>
+          <option value="e-">肩 2 · D11 减小一步</option>
+          <option value="e+">肩 2 · D11 增加一步</option>
         </select>
         <button type="button" class="btn btn-dark" id="jogBtn">试降一步</button>
         <button type="button" class="btn btn-secondary" id="undoJogBtn">撤回一步</button>
@@ -324,7 +324,7 @@
       <div class="modal-body">
         <p id="runSummary"></p>
         <p id="runWarning" class="warning-banner" hidden></p>
-        <p>请确认移动范围内没有障碍物，手已移开。按 Esc 或点急停可中止发送。</p>
+        <p>请确认移动范围内没有障碍物，手已移开。按 Esc 或点急停可中止发送；Arduino IDE 固件会在当前 5°步结束后停止后续步数。</p>
         <div class="execute-buttons">
           <button class="btn btn-secondary" value="cancel" autofocus>取消</button>
           <button class="btn btn-primary" value="write">开始试抬</button>
@@ -336,8 +336,8 @@
   <dialog class="modal" id="firmwareDialog">
     <div class="modal-head">
       <div>
-        <div class="eyebrow">只需一次</div>
-        <h2>让 Arduino 成为通用轨迹执行器</h2>
+        <div class="eyebrow">自动识别</div>
+        <h2>现有 Arduino 固件可直接连接</h2>
       </div>
       <button class="icon-button" id="closeFirmwareBtn" type="button" aria-label="关闭">
         <i data-lucide="x"></i>
@@ -345,15 +345,15 @@
     </div>
     <div class="modal-body">
       <ol class="steps">
-        <li><strong>保持原来的三路接线不变：</strong>D9 底座、D10 肩舵机 1、D11 肩舵机 2；舵机仍由外部 5V 供电，并与 Uno 共地。</li>
-        <li>先让笔尖离纸。<a href="ArmStream/ArmStream.ino" download="ArmStream.ino">下载 ArmStream 3 固件</a>，在 Arduino IDE 打开，选择 Uno 和对应 COM 口，点击上传。新固件支持读取指令角度，并修正旧版动作解析。</li>
-        <li>上传完成后关闭 Arduino IDE（至少关闭串口监视器），回到本网页点“连接 USB 串口”。浏览器会接管同一个 USB COM 口。</li>
-        <li>等机械臂静止，垫好废纸。选“一”，先模拟，再点“实机落笔”。选肩部方向，每点一步观察笔尖，反向就撤回。笔尖轻触纸面后确认起点开始写。</li>
+        <li><strong>不用为了使用网页重新烧录。</strong>网页会先识别 Arduino IDE 里的三舵机标定程序（9600 baud），再尝试 ArmStream 3（115200 baud）。</li>
+        <li><strong>Arduino IDE 标定固件：</strong>自动读取 J1/J2/J3 当前角度，用 <code>1/2/3</code> 选关节、<code>+/-</code> 每次移动 5°。网页的试降、回撤、绘制和急停会自动转换成这些指令。</li>
+        <li><strong>ArmStream 3：</strong>仍支持 <code>M 底座 肩1 肩2 毫秒</code> 连续动作和 1° 定位。只有需要更细步进时才需要<a href="ArmStream/ArmStream.ino" download="ArmStream.ino">下载并上传 ArmStream 3</a>。</li>
+        <li>保持原来的 D9 底座、D10 肩舵机 1、D11 肩舵机 2 接线。先让笔尖离纸，关闭 Arduino IDE 串口监视器，再点“连接 USB 串口”。连接时开发板可能回中。</li>
       </ol>
       <div class="protocol-box">
-        <div><span>固件串口</span><strong>115200 baud</strong></div>
-        <div><span>动作指令</span><code>M 底座 肩1 肩2 毫秒</code></div>
-        <div><span>可调范围</span><code>三只舵机均为 0–180° 全行程</code></div>
+        <div><span>Arduino IDE 固件</span><strong>9600 baud · 5°步进</strong></div>
+        <div><span>它的软限位</span><code>底座 25–155° / 肩 60–120° / 55–125°</code></div>
+        <div><span>ArmStream 3</span><strong>115200 baud · 1°步进</strong></div>
       </div>
       <p class="helper-text">如果浏览器没有“串口”权限或找不到设备，请确认使用的是 Chrome/Edge 桌面版，并通过 HTTPS 或 localhost 打开网页。</p>
     </div>
@@ -361,7 +361,7 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="app.js?v=pen4"></script>
+  <script src="app.js?v=pen5"></script>
   <script async src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" onload="refreshIcons()"></script>
 </body>
 </html>
