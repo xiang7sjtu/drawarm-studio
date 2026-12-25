@@ -305,7 +305,7 @@ const test = async () => {
   assert.equal(serial.supportsSync, false);
   assert.deepEqual(serial.reportedPins, {b:9,s:12,e:11});
   assert.match(hardwareWriteBlockReason(), /D12.*D13/);
-  assert.equal(hardwareReadyForWrite(), false);
+  assert.equal(hardwareReadyForWrite(), true, "旧固件也必须允许用户实机试写");
   assert.equal(dom.statusText.textContent, "已连接但引脚错误 · 右肩 D13 未接管");
   loadSample("一",false);
   assert(state.plan.commands.length > 0);
@@ -380,7 +380,8 @@ const test = async () => {
   assert.deepEqual(serial.reportedPins, {b:9,s:13,e:11});
   assert.equal(serial.supportsSync, false);
   assert.match(hardwareWriteBlockReason(), /SYNC 1/);
-  assert.equal(dom.statusText.textContent, "已连接但固件不同步 · 完整写字已锁定");
+  assert.equal(hardwareReadyForWrite(), true);
+  assert.equal(dom.statusText.textContent, "已连接但固件不同步 · 可实机试写");
   await serial.disconnect();
 
   const streamPort = makePort("stream");

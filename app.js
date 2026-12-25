@@ -329,7 +329,7 @@ function formatPinMap(reportedPins) {
     ? "?"
     : `J${axes.indexOf(key) + 1}→D${reportedPins[key]}`).join("，");
 }
-// 9600 标定固件必须同时满足两件事才允许驱动完整连杆：
+// 这两个条件用来判断能否执行真正同帧双肩测试；不满足时仍允许实机试写：
 // 1. 固件实际绑定 D9/D13/D11，而不是旧版 D9/D12/D11；
 // 2. 支持单条 M 同步插值，D13 与 D11 才会在同一轮更新。
 // ArmStream 3 源码固定使用 D9/D13/D11，且本来就在同一循环更新三轴。
@@ -343,12 +343,14 @@ function hardwareWriteBlockReason() {
   }
   if (!serial.supportsSync) {
     return "主板引脚虽然是 D9/D13/D11，但仍是旧版固件（没有回报 SYNC 1），" +
-      "无法保证 D13 与 D11 同一帧同步。请上传新版三舵机固件并重新连接。";
+      "无法保证 D13 与 D11 同一帧同步；可以继续实机写字，但建议上传新版固件后重连。";
   }
   return "";
 }
 function hardwareReadyForWrite() {
-  return state.connected && Boolean(state.pose) && !hardwareWriteBlockReason();
+  // 引脚/同步检查用于强烈提示，但不能阻止用户实机试写。
+  // 旧固件的“三轴交替步进”和舵机端口测试仍可独立工作。
+  return state.connected && Boolean(state.pose);
 }
 function validPose(p, driver = activeDriver()) {
   return axes.every(k => {
@@ -1296,7 +1298,7 @@ function updateConnectionUI(connected, message = "") {
     ? (calibration && !pinsMatch
       ? "已连接但引脚错误 · 右肩 D13 未接管"
       : writeBlocked
-        ? "已连接但固件不同步 · 完整写字已锁定"
+        ? "已连接但固件不同步 · 可实机试写"
         : `机械臂已连接 · ${calibration ? "IDE 9600 · D13/D11 同步" : "ArmStream 115200"}`)
     : message || "机械臂未连接";
   dom.connectBtn.querySelector("span").textContent = connected ? "断开 USB 串口" : "连接 USB 串口";
@@ -1306,7 +1308,7 @@ function updateConnectionUI(connected, message = "") {
   dom.serialNote.classList.toggle("is-bad", !connected && Boolean(message) && message !== "机械臂未连接" || Boolean(writeBlocked));
   if (connected) {
     dom.serialNote.textContent = writeBlocked
-      ? writeBlocked + " 当前仍可打开“舵机测试”逐口排查，但“实机落笔”和“双肩同步测试”已被安全锁定。"
+      ? writeBlocked + " “实机落笔”仍可使用；只有“双肩同步测试”会等待正确的 D13/D11 同步固件。"
       : calibration
         ? `主板回报：${formatPinMap(serial.reportedPins)}，SYNC 1。已确认 D13 右肩与 D11 左肩都接入；网页每次用一条 M 指令发送，三轴同一进度更新，双肩同时启动、同时到达。`
         : "已识别 ArmStream 3：115200，D9/D13/D11，1°步进，三轴同帧更新。点“实机落笔”前先移开纸张并确认笔位。";
@@ -1342,7 +1344,7 @@ async function toggleConnection() {
     await serial.connect();
     const blocked = hardwareWriteBlockReason();
     if (blocked) {
-      toast(`已连上串口，但完整写字已锁定：${blocked}`, "error", 8000);
+      toast(`已连上串口，实机写字可用；注意：${blocked}`, "info", 8000);
     } else {
       toast(
         serial.protocol === CALIBRATION_DRIVER.key
@@ -1484,10 +1486,7 @@ function openPlacement(simulate) {
   if (placement || state.playing || state.connecting || state.generating || state.activeStroke ||
       !state.plan?.commands.length || state.plan.error || (!simulate && (!state.connected || !state.pose))) return;
   if (!simulate && !hardwareReadyForWrite()) {
-    const reason = hardwareWriteBlockReason();
-    dom.serialNote.classList.add("is-bad");
-    dom.serialNote.textContent = reason;
-    toast(reason, "error", 7000);
+    toast("请先连接 USB 串口。", "error");
     return;
   }
   placement = { simulate, pose: poseOf(state.plan.anchor), source: state.plan, plan: state.plan,

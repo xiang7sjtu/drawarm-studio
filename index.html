@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>笔画工坊 · DrawArm Studio</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="styles.css?v=pen12">
+  <link rel="stylesheet" href="styles.css?v=pen13">
 </head>
 <body>
   <div class="app-shell">
@@ -400,7 +400,7 @@
     </div>
     <div class="modal-body">
       <ol class="steps">
-        <li><strong>必须让主板回报 <code>PINS 9 13 11</code>、<code>J2 ... D13</code>、<code>J3 ... D11</code> 和 <code>SYNC 1</code>。</strong>网页现在会读取这些真实状态。若主板还回报 <code>J2 ... D12</code>，就是旧固件仍在运行，网页会明确显示“右肩 D13 未接管”并锁定完整写字，不再让你误以为三轴都已就绪。</li>
+        <li><strong>要让 D13 与 D11 真正同时运动，必须让主板回报 <code>PINS 9 13 11</code>、<code>J2 ... D13</code>、<code>J3 ... D11</code> 和 <code>SYNC 1</code>。</strong>网页会读取这些真实状态。若主板还回报 <code>J2 ... D12</code>，网页会提示“右肩 D13 未接管”；此时仍可点“实机落笔”试写，但只有上传新版固件后才能保证两个肩同时动。</li>
         <li><strong>上传这一版三舵机固件：</strong><a href="ThreeServoArm/ThreeServoArm.ino" download="ThreeServoArm.ino">下载 ThreeServoArm.ino</a>，用 Arduino IDE 打开并按 Uno 上传。上传完先拔插一次 USB 数据线，再回到网页点“连接 USB 串口”。固件状态里看到 <code>PINS 9 13 11</code> 与 <code>SYNC 1</code> 才算右肩 D13 真正接管。</li>
         <li><strong>为什么以前只有左边 D11 动：</strong>旧固件把 J2 输出写在 D12，而你的右肩线插在 D13；单口测试会临时把测试波形送到 D13，所以测试能动，完整写字却仍走 D12。现在必须把使用 D13/D11 的新固件上传到主板，网页端的安全拦截已经同步修好。</li>
         <li><strong>双肩控制：</strong>D9 负责左右回转；D13 与 D11 镜像安装，纸面水平前后由两肩<strong>等量反向</strong>驱动。网页把 D9、D13、D11 的目标放进同一条 <code>M 底座 右肩 左肩 毫秒</code>，主板每轮同时写三轴。</li>
@@ -417,7 +417,7 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="app.js?v=pen12"></script>
+  <script src="app.js?v=pen13"></script>
   <script async src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" onload="refreshIcons()"></script>
 </body>
 </html>
