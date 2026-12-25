@@ -19,6 +19,7 @@ const CALIBRATION_DRIVER = {
   angleStep: 5,
   limits: { b: [25, 155], s: [60, 120], e: [55, 125] },
 };
+const SERVO_TEST_PINS = [9, 10, 11, 12, 13];
 const DEFAULT_CALIB = {
   // 每次按控制器上一次指令角度定位。
   charSize: 200,
@@ -42,6 +43,7 @@ const state = {
   run: null,
   lift: { s: 0, e: 0, tested: false, enabled: false },
   connected: false,
+  testingServo: false,
   showConnectors: true,
 };
 
@@ -736,6 +738,7 @@ class ArmSerial {
     this.currentPose = null;
     this.stopRequested = false;
     this.linkId = 0;
+    this.testingPin = null;
   }
 
   static isSupported() {
@@ -765,6 +768,7 @@ class ArmSerial {
       this.protocol = null;
       this.currentPose = null;
       this.stopRequested = false;
+      this.testingPin = null;
       let calibrationError = null;
       let pose = null;
 
@@ -907,6 +911,21 @@ class ArmSerial {
     return pose;
   }
 
+  async testPin(pin) {
+    if (!SERVO_TEST_PINS.includes(pin)) throw new Error("只允许测试主板 D9、D10、D11、D12 或 D13");
+    if (!this.connected) throw new Error("请先连接 USB 串口");
+    if (this.testingPin) throw new Error("已经有一项舵机测试正在运行");
+    this.testingPin = pin;
+    try {
+      const terminal = line =>
+        line === `TEST DONE D${pin}` || line === `TEST STOP D${pin}`;
+      const reply = await this.sendLine(`T${pin}`, [terminal], 6000);
+      return reply.line;
+    } finally {
+      this.testingPin = null;
+    }
+  }
+
   async readLoop(linkId = this.linkId) {
     let buffer = "";
     try {
@@ -950,10 +969,10 @@ class ArmSerial {
       window.clearTimeout(pending.timer);
       this.pending = null;
       pending.resolve({ line, lines: pending.lines });
-    } else if (line === "ERR") {
+    } else if (line === "ERR" || line === "BUSY") {
       window.clearTimeout(pending.timer);
       this.pending = null;
-      pending.reject(new Error("Arduino 返回 ERR"));
+      pending.reject(new Error(line === "BUSY" ? "控制器正在执行其他动作" : "Arduino 返回 ERR"));
     } else if (line === "STOP" && !pending.expected.some(token => token === "STOP")) {
       window.clearTimeout(pending.timer);
       this.pending = null;
@@ -1049,6 +1068,14 @@ class ArmSerial {
   async stop() {
     if (!this.writer) return;
     if (this.protocol === CALIBRATION_DRIVER.key) {
+      if (this.testingPin) {
+        try {
+          await this.writeRaw("X\n");
+        } catch (_) {
+          // Disconnect race: nothing else to do.
+        }
+        return;
+      }
       // 标定程序每次 +/- 都立即完成，没有长动作可取消；此标志会截断尚未发送的后续 5° 步。
       this.stopRequested = true;
       return;
@@ -1070,6 +1097,7 @@ class ArmSerial {
       this.protocol = null;
       this.currentPose = null;
       this.stopRequested = false;
+      this.testingPin = null;
       this.setState(false);
     }
   }
@@ -1162,20 +1190,61 @@ async function toggleConnection() {
   }
 }
 
+async function runServoTest() {
+  const pin = Number(dom.testPin.value);
+  if (!SERVO_TEST_PINS.includes(pin)) {
+    dom.servoTestStatus.textContent = "请选择 D9、D10、D11、D12 或 D13。";
+    return;
+  }
+  if (!state.connected) {
+    dom.servoTestStatus.textContent = "请先连接 USB 串口，再开始测试。";
+    return;
+  }
+  if (state.testingServo || state.playing || state.connecting) return;
+
+  state.testingServo = true;
+  dom.servoTestStatus.textContent = `正在测试 D${pin}：舵机应小幅摆动后回中，请观察约 2–3 秒。`;
+  syncButtons();
+  try {
+    const reply = await serial.testPin(pin);
+    if (reply.startsWith("TEST STOP")) {
+      dom.servoTestStatus.textContent = `D${pin} 测试已中止。`;
+      toast(`D${pin} 测试已中止。`, "info");
+    } else {
+      dom.servoTestStatus.textContent =
+        `D${pin} 测试完成，已输出回中信号。若舵机动了，说明这个口能驱动该舵机；若完全不动，换一个口再测。`;
+      toast(`D${pin} 已完成摆动并回中。`, "success");
+    }
+  } catch (error) {
+    dom.servoTestStatus.textContent = `D${pin} 测试失败：${error.message || error}`;
+    toast(`D${pin} 测试失败：${error.message || error}`, "error", 5000);
+  } finally {
+    state.testingServo = false;
+    syncButtons();
+  }
+}
+
 function syncButtons() {
-  const busy = !!placement || state.playing || state.connecting || state.generating;
+  const busy = !!placement || state.playing || state.connecting || state.generating || state.testingServo;
   const bad = !state.plan?.commands.length || state.plan.error;
   dom.playBtn.disabled = !!(busy || bad || !state.connected);
   dom.simulateBtn.disabled = !!(busy || bad);
   dom.connectBtn.disabled = !!busy || !window.isSecureContext || !ArmSerial.isSupported();
-  dom.stopBtn.disabled = !state.playing;
+  dom.stopBtn.disabled = !state.playing && !state.testingServo;
   for (const el of document.querySelectorAll(".left-panel button, .left-panel input, .left-panel textarea, .right-panel input, #resetCalibBtn, #firmwareBtn")) {
     el.disabled = !!busy;
   }
+  dom.servoTestBtn.disabled = !!busy || !window.isSecureContext || !ArmSerial.isSupported();
+  dom.runServoTestBtn.disabled = !!busy || !state.connected;
   dom.testLiftBtn.disabled = !!busy || !state.connected || !(state.lift.s || state.lift.e);
   dom.useLift.disabled = !!busy || !state.lift.tested;
-  dom.stopBtn.querySelector("span").textContent = state.run?.mode === "simulate" ? "停止模拟" : "急停";
-  document.body.classList.toggle("in-motion", state.playing && state.run?.mode !== "simulate");
+  dom.stopBtn.querySelector("span").textContent = state.testingServo
+    ? "停止测试"
+    : state.run?.mode === "simulate" ? "停止模拟" : "急停";
+  document.body.classList.toggle(
+    "in-motion",
+    state.testingServo || (state.playing && state.run?.mode !== "simulate"),
+  );
 }
 
 function resetLift() {
@@ -1435,6 +1504,11 @@ async function playPlan(mode, plan, confirmed) {
 }
 
 async function stopDrawing() {
+  if (state.testingServo) {
+    dom.servoTestStatus.textContent = "正在停止 D" + dom.testPin.value + " 测试…";
+    await serial.stop();
+    return;
+  }
   const run = state.run;
   if (!run || run.cancelled) return;
   run.cancelled = true;
@@ -1590,6 +1664,7 @@ function init() {
     "playBtn", "stopBtn", "serialNote", "penCaption", "simulateBtn",
     "sampleLineBtn", "sampleBoxBtn", "sampleTenBtn", "liftS", "liftE", "liftSOut", "liftEOut",
     "useLift", "testLiftBtn", "liftHint", "connectorLegend", "runDialog", "runSummary", "runWarning", "runTitle",
+    "servoTestBtn", "servoTestDialog", "closeServoTestBtn", "testPin", "runServoTestBtn", "servoTestStatus",
   ].forEach((id) => {
     dom[id] = $(id);
   });
@@ -1668,6 +1743,27 @@ function init() {
     if (state.playing) void stopDrawing();
   });
   dom.stopBtn.addEventListener("click", stopDrawing);
+
+  dom.servoTestBtn.addEventListener("click", () => {
+    dom.servoTestStatus.textContent = state.connected
+      ? "选择你实际接线的信号端，再把舵机抬离桌面或脱开连杆后开始测试。"
+      : "请先关闭 Arduino IDE 串口监视器并连接 USB 串口。";
+    dom.servoTestDialog.showModal();
+  });
+  dom.closeServoTestBtn.addEventListener("click", () => dom.servoTestDialog.close());
+  dom.servoTestDialog.addEventListener("cancel", (event) => {
+    if (state.testingServo) event.preventDefault();
+  });
+  dom.servoTestDialog.addEventListener("click", (event) => {
+    if (event.target === dom.servoTestDialog && !state.testingServo) dom.servoTestDialog.close();
+  });
+  dom.testPin.addEventListener("change", () => {
+    if (!state.testingServo) {
+      dom.servoTestStatus.textContent =
+        `已选择 D${dom.testPin.value}。确认舵机信号线接在这个口，再点“开始摆动测试”。`;
+    }
+  });
+  dom.runServoTestBtn.addEventListener("click", runServoTest);
 
   dom.firmwareBtn.addEventListener("click", () => dom.firmwareDialog.showModal());
   dom.closeFirmwareBtn.addEventListener("click", () => dom.firmwareDialog.close());

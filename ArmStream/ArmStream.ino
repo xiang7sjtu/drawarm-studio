@@ -1,12 +1,14 @@
 // ArmStream 3 · Arduino Uno / 三舵机写字
-// D9 底座 / D13、D11 双肩（肩 1 已从 D10 迁到 D13）。上电或串口复位会回中，连接前先移开纸张。
+// D9 底座 / D12、D11 双肩（肩 1 已从 D10 迁到 D12）。上电或串口复位会回中，连接前先移开纸张。
 // 115200 baud，整数角度，每行一条指令。Q 返回最近指令角度，无位置传感器。
+// T 9..T 13 可单独测试所选主板信号端，S 中止。
 #include <Servo.h>
 #include <stdlib.h>
 #include <string.h>
 
 Servo motors[3];
-const byte pins[] = {9, 13, 11};
+Servo testMotor;
+const byte pins[] = {9, 12, 11};
 int pose[] = {90, 90, 90};
 int origin[3], target[3];
 unsigned long started, duration, lastStep;
@@ -14,6 +16,77 @@ bool moving = false;
 char buffer[48];
 byte used = 0;
 bool invalidLine = false;
+bool pinTestActive = false;
+byte pinTestPin = 0;
+int pinTestRestore = -1;
+unsigned long pinTestStarted = 0;
+const int TEST_CENTER = 90;
+const int TEST_SWING = 12;
+const unsigned long TEST_OUT_MS = 650;
+const unsigned long TEST_ACROSS_MS = 900;
+const unsigned long TEST_RETURN_MS = 750;
+const unsigned long TEST_HOLD_MS = 120;
+
+int pinTestAngle(unsigned long elapsed) {
+  if (elapsed < TEST_OUT_MS) {
+    return TEST_CENTER + (long)TEST_SWING * (long)elapsed / (long)TEST_OUT_MS;
+  }
+  const unsigned long across = elapsed - TEST_OUT_MS;
+  if (across < TEST_ACROSS_MS) {
+    return TEST_CENTER + TEST_SWING -
+           (long)(2 * TEST_SWING) * (long)across / (long)TEST_ACROSS_MS;
+  }
+  const unsigned long returning = across - TEST_ACROSS_MS;
+  if (returning < TEST_RETURN_MS) {
+    return TEST_CENTER - TEST_SWING +
+           (long)TEST_SWING * (long)returning / (long)TEST_RETURN_MS;
+  }
+  return TEST_CENTER;
+}
+
+void beginPinTest(byte pin) {
+  if (pin < 9 || pin > 13) { Serial.println(F("ERR")); return; }
+  if (pinTestActive || moving) { Serial.println(F("BUSY")); return; }
+  pinTestPin = pin;
+  pinTestRestore = -1;
+  for (byte i = 0; i < 3; i++) {
+    if (pins[i] == pin) {
+      motors[i].detach();
+      pinTestRestore = i;
+      break;
+    }
+  }
+  pinTestActive = true;
+  pinTestStarted = millis();
+  testMotor.attach(pin);
+  testMotor.write(TEST_CENTER);
+  Serial.print(F("TEST START D"));
+  Serial.println(pin);
+}
+
+void finishPinTest(bool aborted) {
+  if (!pinTestActive) return;
+  testMotor.detach();
+  if (pinTestRestore >= 0) {
+    motors[pinTestRestore].attach(pins[pinTestRestore]);
+    motors[pinTestRestore].write(pose[pinTestRestore]);
+  }
+  pinTestActive = false;
+  pinTestRestore = -1;
+  Serial.print(aborted ? F("TEST STOP D") : F("TEST DONE D"));
+  Serial.println(pinTestPin);
+  pinTestPin = 0;
+}
+
+void updatePinTest() {
+  if (!pinTestActive) return;
+  const unsigned long elapsed = millis() - pinTestStarted;
+  if (elapsed >= TEST_OUT_MS + TEST_ACROSS_MS + TEST_RETURN_MS + TEST_HOLD_MS) {
+    finishPinTest(false);
+    return;
+  }
+  testMotor.write(pinTestAngle(elapsed));
+}
 
 void updateMotion() {
   if (!moving) return;
@@ -34,16 +107,30 @@ void updateMotion() {
 
 void handleCommand() {
   if (!strcmp(buffer, "S") || !strcmp(buffer, "s")) {
+    if (pinTestActive) { finishPinTest(true); return; }
     moving = false;
     Serial.println(F("STOP"));
     return;
   }
+  if (pinTestActive) { Serial.println(F("BUSY")); return; }
   if (!strcmp(buffer, "P")) { Serial.println(F("PONG 3")); return; }
   if (!strcmp(buffer, "L")) { Serial.println(F("LIMITS 0 180 0 180 0 180")); return; }
   if (!strcmp(buffer, "Q")) {
     Serial.print(F("POSE"));
     for (byte i = 0; i < 3; i++) { Serial.print(' '); Serial.print(pose[i]); }
     Serial.println();
+    return;
+  }
+  if (buffer[0] == 'T') {
+    char *cursor = buffer + 1;
+    while (*cursor == ' ') cursor++;
+    char *after = cursor;
+    const long pin = strtol(cursor, &after, 10);
+    if (cursor == after || *after || pin < 9 || pin > 13) {
+      Serial.println(F("ERR"));
+      return;
+    }
+    beginPinTest((byte)pin);
     return;
   }
   if (moving || buffer[0] != 'M' || buffer[1] != ' ') {
@@ -94,4 +181,5 @@ void loop() {
     }
   }
   updateMotion();
+  updatePinTest();
 }

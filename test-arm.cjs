@@ -13,7 +13,8 @@ const test = async () => {
   const ui = { style:{}, classList:{toggle(){}}, querySelector:()=>({}) };
   for (const id of ["strokeCount","pointCount","timeEstimate","commandBadge","penCaption","connectorWarning",
     "connectorWarningText","connectorLegend","planPreview","playBtn","simulateBtn","connectBtn","stopBtn",
-    "testLiftBtn","useLift","progressFill","progressPercent","progressLabel","liftHint"]) {
+    "testLiftBtn","useLift","progressFill","progressPercent","progressLabel","liftHint",
+    "servoTestBtn","runServoTestBtn"]) {
     dom[id] = {...ui};
   }
   for (const id of ["positionMode","positionHelp","jogDirection","jogBtn","undoJogBtn","positionStatus",
@@ -167,10 +168,12 @@ const test = async () => {
     let selected = 1;
     let angles = [90, 90, 90];
     let baudRate = null;
+    const testedPins = [];
     const send = text => controller.enqueue(new TextEncoder().encode(text + "\r\n"));
     return {
       get baudRate() { return baudRate; },
       get angles() { return angles; },
+      get testedPins() { return testedPins; },
       async open(options) {
         baudRate = options.baudRate;
         this.readable = new ReadableStream({ start(value) { controller = value; } });
@@ -182,7 +185,7 @@ const test = async () => {
               if (input === "p") {
                 send("---------------- 当前状态 ----------------");
                 send("J1 底座回转  D9 : " + angles[0] + " deg   安全范围 25..155   HOME 90");
-                send("J2 肩部主抬 D13: " + angles[1] + " deg   安全范围 60..120   HOME 90");
+                send("J2 肩部主抬 D12: " + angles[1] + " deg   安全范围 60..120   HOME 90");
                 send("J3 肘部连杆 D11: " + angles[2] + " deg   安全范围 55..125   HOME 90");
                 send("-----------------------------------------");
               } else if (/^[123]$/.test(input)) {
@@ -191,6 +194,11 @@ const test = async () => {
               } else if (input === "+" || input === "-") {
                 angles[selected - 1] += input === "+" ? 5 : -5;
                 send("J" + selected + " -> " + angles[selected - 1] + " deg  (软限位)");
+              } else if (/^T(?:9|1[0-3])$/.test(input)) {
+                const pin = Number(input.slice(1));
+                testedPins.push(pin);
+                send("TEST START D" + pin);
+                send("TEST DONE D" + pin);
               }
               return;
             }
@@ -205,6 +213,11 @@ const test = async () => {
             } else if (input.startsWith("M ")) {
               angles = input.split(/\s+/).slice(1, 4).map(Number);
               send("OK");
+            } else if (/^T(?:9|1[0-3])$/.test(input)) {
+              const pin = Number(input.slice(1));
+              testedPins.push(pin);
+              send("TEST START D" + pin);
+              send("TEST DONE D" + pin);
             }
           }
         });
@@ -234,6 +247,11 @@ const test = async () => {
   assert.equal(moved.line,"OK");
   assert.deepEqual(moved.pose,{b:95,s:100,e:85});
   assert.deepEqual(await serial.queryPose(),{b:95,s:100,e:85});
+  for (const pin of [9, 10, 11, 12, 13]) {
+    assert.equal(await serial.testPin(pin), "TEST DONE D" + pin);
+  }
+  assert.deepEqual(calibrationPort.testedPins, [9, 10, 11, 12, 13]);
+  await assert.rejects(serial.testPin(8), /只允许测试主板/);
   await serial.disconnect();
 
   const streamPort = makePort("stream");
@@ -245,9 +263,11 @@ const test = async () => {
   const streamMove = await serial.moveTo({b:91,s:90,e:90,durationMs:500});
   assert.equal(streamMove.line,"OK");
   assert.deepEqual(streamMove.pose,{b:91,s:90,e:90});
+  assert.equal(await serial.testPin(13), "TEST DONE D13");
+  assert.deepEqual(streamPort.testedPins, [13]);
   await serial.disconnect();
 
-  console.log("PASS: samples, placement, jog, cancellation, lift, Arduino IDE 9600 auto-detection and 5-degree moves, ArmStream 115200 fallback.");
+  console.log("PASS: samples, placement, jog, cancellation, lift, Arduino IDE 9600 auto-detection and 5-degree moves, D9-D13 servo-pin tests, ArmStream 115200 fallback.");
 };
 vm.runInContext(script + "\n(" + test.toString() + ")()",context).catch(err => {
   console.error(err);
