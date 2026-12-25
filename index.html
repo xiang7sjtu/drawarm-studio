@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>笔画工坊 · DrawArm Studio</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="styles.css?v=pen10">
+  <link rel="stylesheet" href="styles.css?v=pen12">
 </head>
 <body>
   <div class="app-shell">
@@ -219,7 +219,7 @@
             <h3>映射方式</h3>
             <span class="tiny-badge teal">近似极坐标</span>
           </div>
-          <p class="helper-text compact">横向由底座转动，纵向按两个参考角的差值让双肩同步伸缩。按首点计算角度差，模拟只展示计划路线，纸上尺寸和弧度取决于连杆。</p>
+          <p class="helper-text compact">横向由 D9 底座转动，纵向（纸面上下）由 D13 右肩与 D11 左肩反向协同，让笔架沿水平面向前后伸缩，而不是把手臂抬高或压低。底座回转配合前后伸缩会形成圆弧轨迹，先用圆弧写字，再按实测标定幅度与方向。</p>
 
           <label class="slider-row" for="charSize">
             <span>整体字形大小（摆幅倍率）</span>
@@ -234,13 +234,13 @@
           <input type="range" id="baseSwing" min="5" max="90" step="1" value="30">
 
           <label class="slider-row" for="nearAngle">
-            <span>纵向起始参考角</span>
+            <span>水平前后行程 · 起点参考角</span>
             <output id="nearAngleOut">75°</output>
           </label>
           <input type="range" id="nearAngle" min="0" max="180" step="1" value="75">
 
           <label class="slider-row" for="farAngle">
-            <span>纵向结束参考角</span>
+            <span>水平前后行程 · 终点参考角</span>
             <output id="farAngleOut">105°</output>
           </label>
           <input type="range" id="farAngle" min="0" max="180" step="1" value="105">
@@ -368,6 +368,18 @@
         </button>
       </div>
       <div class="servo-test-status" id="servoTestStatus" role="status">请先连接 USB 串口。</div>
+      <section class="pair-test-panel" aria-labelledby="pairTestTitle">
+        <div>
+          <div class="eyebrow">完整写字必测</div>
+          <h3 id="pairTestTitle">D13 右肩 + D11 左肩同步前后测试</h3>
+        </div>
+        <p>底座 D9 保持不动。新版固件会用<strong>同一条同步指令</strong>让 D13 加约 6°、D11 减约 6°，停住约 0.6 秒后再同时回原位。两只蓝色舵机应当同时启动、同时结束；如果只有一边动，或整条手臂上下抬而不是让笔架前后移动，请立即点“停止双肩测试”。</p>
+        <button class="btn btn-primary btn-wide" id="runShoulderPairBtn" type="button" disabled>
+          <i data-lucide="move-horizontal"></i>
+          <span>双肩一起前后测试</span>
+        </button>
+        <div class="servo-test-status" id="shoulderPairStatus" role="status">请先连接并确认识别到 D9/D13/D11 与 SYNC 1。</div>
+      </section>
       <ol class="steps">
         <li>要判断舵机或主板端口：保持同一只舵机和供电不变，只把信号线换到下一个 D 口，再点一次测试。</li>
         <li>动了：记录这个口；完全不动：记录该口并换口重测。比较 D9、D10、D11、D12、D13 的结果即可定位。</li>
@@ -380,7 +392,7 @@
     <div class="modal-head">
       <div>
         <div class="eyebrow">自动识别</div>
-        <h2>现有 Arduino 固件可直接连接</h2>
+        <h2>先核对主板实际回报的引脚</h2>
       </div>
       <button class="icon-button" id="closeFirmwareBtn" type="button" aria-label="关闭">
         <i data-lucide="x"></i>
@@ -388,23 +400,24 @@
     </div>
     <div class="modal-body">
       <ol class="steps">
-        <li><strong>先识别 9600 标定固件。</strong>新版固件会在状态里报告 <code>SYNC 1</code>；网页识别到后，底座、右肩 D13、左肩 D11 会按同一条 <code>M 底座 右肩 左肩 毫秒</code> 指令同步插值，两只肩舵机同时启动、同时到达。</li>
-         <li><strong>Arduino IDE 标定固件：</strong>自动读取 J1/J2/J3 当前角度，用 <code>1/2/3</code> 选关节、<code>+/-</code> 每次移动 5°。新版固件用同一条 <code>M</code> 连续同步；旧版固件也会让三轴逐周期交替各走一步，不会走完一只肩才动另一只。</li>
-        <li><strong>ArmStream 3：</strong>仍支持 <code>M 底座 肩1 肩2 毫秒</code> 连续动作和 1° 定位。只有需要更细步进时才需要<a href="ArmStream/ArmStream.ino" download="ArmStream.ino">下载并上传 ArmStream 3</a>。</li>
-        <li>当前接线为 D9 底座、D13 右肩舵机 1、D11 左肩舵机 2。先让笔尖离纸，关闭 Arduino IDE 串口监视器，再点“连接 USB 串口”。连接时开发板可能回中。</li>
+        <li><strong>必须让主板回报 <code>PINS 9 13 11</code>、<code>J2 ... D13</code>、<code>J3 ... D11</code> 和 <code>SYNC 1</code>。</strong>网页现在会读取这些真实状态。若主板还回报 <code>J2 ... D12</code>，就是旧固件仍在运行，网页会明确显示“右肩 D13 未接管”并锁定完整写字，不再让你误以为三轴都已就绪。</li>
+        <li><strong>上传这一版三舵机固件：</strong><a href="ThreeServoArm/ThreeServoArm.ino" download="ThreeServoArm.ino">下载 ThreeServoArm.ino</a>，用 Arduino IDE 打开并按 Uno 上传。上传完先拔插一次 USB 数据线，再回到网页点“连接 USB 串口”。固件状态里看到 <code>PINS 9 13 11</code> 与 <code>SYNC 1</code> 才算右肩 D13 真正接管。</li>
+        <li><strong>为什么以前只有左边 D11 动：</strong>旧固件把 J2 输出写在 D12，而你的右肩线插在 D13；单口测试会临时把测试波形送到 D13，所以测试能动，完整写字却仍走 D12。现在必须把使用 D13/D11 的新固件上传到主板，网页端的安全拦截已经同步修好。</li>
+        <li><strong>双肩控制：</strong>D9 负责左右回转；D13 与 D11 镜像安装，纸面水平前后由两肩<strong>等量反向</strong>驱动。网页把 D9、D13、D11 的目标放进同一条 <code>M 底座 右肩 左肩 毫秒</code>，主板每轮同时写三轴。</li>
+        <li><strong>ArmStream 3：</strong>源码固定使用 D9/D13/D11，也支持 <code>M 底座 肩1 肩2 毫秒</code>；可在<a href="ArmStream/ArmStream.ino" download="ArmStream.ino">这里下载 ArmStream 3</a>。当前优先上传上面的 ThreeServoArm 固件，因为它会在状态里逐项报告引脚供网页核验。</li>
       </ol>
       <div class="protocol-box">
-        <div><span>Arduino IDE 固件</span><strong>9600 baud · 5°步进 · 双肩同步</strong></div>
+        <div><span>Arduino IDE 固件</span><strong>9600 baud · PINS 9 13 11 · SYNC 1</strong></div>
         <div><span>它的软限位</span><code>底座 25–155° / 肩 60–120° / 55–125°</code></div>
-        <div><span>ArmStream 3</span><strong>115200 baud · 1°步进</strong></div>
+        <div><span>双肩水平动作</span><strong>D13 +Δ / D11 −Δ · 同一条 M 指令</strong></div>
       </div>
-      <p class="helper-text">如果浏览器没有“串口”权限或找不到设备，请确认使用的是 Chrome/Edge 桌面版，并通过 HTTPS 或 localhost 打开网页。</p>
+      <p class="helper-text">连接前先关闭 Arduino IDE 的串口监视器，或点它的“断开连接”。如果浏览器没有“串口”权限或找不到设备，请确认使用的是 Chrome/Edge 桌面版，并通过 HTTPS 或 localhost 打开网页。</p>
     </div>
   </dialog>
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="app.js?v=pen10"></script>
+  <script src="app.js?v=pen12"></script>
   <script async src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" onload="refreshIcons()"></script>
 </body>
 </html>

@@ -20,6 +20,10 @@ const CALIBRATION_DRIVER = {
   limits: { b: [25, 155], s: [60, 120], e: [55, 125] },
 };
 const SERVO_TEST_PINS = [9, 10, 11, 12, 13];
+const EXPECTED_PIN_MAP = Object.freeze({ b: 9, s: 13, e: 11 });
+const SHOULDER_PAIR_STEP = 6;
+const SHOULDER_PAIR_MOVE_MS = 1000;
+const SHOULDER_PAIR_HOLD_MS = 650;
 const DEFAULT_CALIB = {
   // 每次按控制器上一次指令角度定位。
   charSize: 200,
@@ -44,6 +48,7 @@ const state = {
   lift: { s: 0, e: 0, tested: false, enabled: false },
   connected: false,
   testingServo: false,
+  testingPair: false,
   showConnectors: true,
 };
 
@@ -314,6 +319,37 @@ function samePose(a, b) { return axes.every(k => a[k] === b[k]); }
 function activeDriver() {
   return serial?.protocol === CALIBRATION_DRIVER.key ? CALIBRATION_DRIVER : STREAM_DRIVER;
 }
+function pinMapMatches(reportedPins) {
+  return Boolean(reportedPins) &&
+    axes.every(key => reportedPins[key] === EXPECTED_PIN_MAP[key]);
+}
+function formatPinMap(reportedPins) {
+  if (!reportedPins) return "未报告";
+  return axes.map(key => reportedPins[key] == null
+    ? "?"
+    : `J${axes.indexOf(key) + 1}→D${reportedPins[key]}`).join("，");
+}
+// 9600 标定固件必须同时满足两件事才允许驱动完整连杆：
+// 1. 固件实际绑定 D9/D13/D11，而不是旧版 D9/D12/D11；
+// 2. 支持单条 M 同步插值，D13 与 D11 才会在同一轮更新。
+// ArmStream 3 源码固定使用 D9/D13/D11，且本来就在同一循环更新三轴。
+function hardwareWriteBlockReason() {
+  if (!state.connected || !serial) return "请先连接 USB 串口。";
+  if (serial.protocol !== CALIBRATION_DRIVER.key) return "";
+  if (!pinMapMatches(serial.reportedPins)) {
+    const actual = formatPinMap(serial.reportedPins);
+    return `主板回报的引脚是 ${actual}，而当前接线要求 D9/D13/D11。` +
+      "右肩 D13 在完整动作中不会受控，请先上传新版三舵机固件并重新连接。";
+  }
+  if (!serial.supportsSync) {
+    return "主板引脚虽然是 D9/D13/D11，但仍是旧版固件（没有回报 SYNC 1），" +
+      "无法保证 D13 与 D11 同一帧同步。请上传新版三舵机固件并重新连接。";
+  }
+  return "";
+}
+function hardwareReadyForWrite() {
+  return state.connected && Boolean(state.pose) && !hardwareWriteBlockReason();
+}
 function validPose(p, driver = activeDriver()) {
   return axes.every(k => {
     const [low, high] = driver.limits[k];
@@ -337,7 +373,9 @@ function mapPointToPose(point, start = state.strokes[0]?.[0] || point, anchor = 
   const dy = (point.y - start.y) * (c.invertReach ? -1 : 1);
   const reach = Math.round(dy * (c.farAngle - c.nearAngle) * scale);
   return { b: anchor.b + Math.round(dx * 2 * c.baseSwing * scale),
-    s: anchor.s + reach, e: anchor.e + reach };
+    // 这两个舵机驱动同一套双摇臂并联机构。前后径向伸缩要左右反向协同：
+    // D13 加多少，D11 就减多少；同向相加会互相拧住。底座只负责左右回转。
+    s: anchor.s + reach, e: anchor.e - reach };
 }
 
 function durationForMove(from, to, speed) {
@@ -740,7 +778,10 @@ class ArmSerial {
     this.stopRequested = false;
     this.linkId = 0;
     this.testingPin = null;
+    this.testingPair = false;
+    this.pairStopRequested = false;
     this.supportsSync = false;
+    this.reportedPins = null;
   }
 
   static isSupported() {
@@ -752,6 +793,7 @@ class ArmSerial {
     state.connected = connected;
     if (!connected) {
       state.pose = null;
+      state.testingPair = false;
       lastDirection = "";
       if (placement) closePlacement();
       resetLift();
@@ -771,7 +813,10 @@ class ArmSerial {
       this.currentPose = null;
       this.stopRequested = false;
       this.testingPin = null;
+      this.testingPair = false;
+      this.pairStopRequested = false;
       this.supportsSync = false;
+      this.reportedPins = null;
       let calibrationError = null;
       let pose = null;
 
@@ -891,11 +936,29 @@ class ArmSerial {
     // 标定程序的 p 指令会输出完整状态，以最后一排横线作为结束标记。
     const { lines } = await this.sendLine("p", [line => /^-{20,}$/.test(line)], timeoutMs);
     const values = {};
+    const reportedPins = {};
     for (const line of lines) {
       const match = line.match(/^J([123])\b.*?:\s*(\d+)\s+deg/i);
-      if (match) values[Number(match[1])] = Number(match[2]);
+      if (match) {
+        const index = Number(match[1]);
+        values[index] = Number(match[2]);
+        // 即使旧固件没有 PINS 行，也能从 J2 ... D12 里识别真实输出口。
+        const pin = line.match(/\bD(\d+)\b/i);
+        if (pin) reportedPins[axes[index - 1]] = Number(pin[1]);
+      }
+    }
+    for (const line of lines) {
+      const match = line.match(/^PINS\s+D?(\d+)\s+D?(\d+)\s+D?(\d+)$/i);
+      if (match) {
+        reportedPins.b = Number(match[1]);
+        reportedPins.s = Number(match[2]);
+        reportedPins.e = Number(match[3]);
+      }
     }
     this.supportsSync = lines.includes("SYNC 1");
+    this.reportedPins = axes.every(k => Number.isInteger(reportedPins[k]))
+      ? reportedPins
+      : null;
     const pose = { b: values[1], s: values[2], e: values[3] };
     if (!axes.every(k => Number.isFinite(pose[k])) || !validPose(pose, CALIBRATION_DRIVER)) {
       throw new Error("未读到 J1/J2/J3 角度");
@@ -918,7 +981,7 @@ class ArmSerial {
   async testPin(pin) {
     if (!SERVO_TEST_PINS.includes(pin)) throw new Error("只允许测试主板 D9、D10、D11、D12 或 D13");
     if (!this.connected) throw new Error("请先连接 USB 串口");
-    if (this.testingPin) throw new Error("已经有一项舵机测试正在运行");
+    if (this.testingPin || this.testingPair) throw new Error("已经有一项舵机测试正在运行");
     this.testingPin = pin;
     try {
       const terminal = line =>
@@ -927,6 +990,59 @@ class ArmSerial {
       return reply.line;
     } finally {
       this.testingPin = null;
+    }
+  }
+
+  async testShoulderPair() {
+    if (!this.connected) throw new Error("请先连接 USB 串口");
+    if (this.testingPin || this.testingPair) throw new Error("已经有一项舵机测试正在运行");
+    const blocked = hardwareWriteBlockReason();
+    if (blocked) throw new Error(blocked);
+
+    this.testingPair = true;
+    this.pairStopRequested = false;
+    try {
+      const origin = poseOf(await this.queryPose());
+      const driver = this.protocol === CALIBRATION_DRIVER.key
+        ? CALIBRATION_DRIVER
+        : STREAM_DRIVER;
+      const delta = SHOULDER_PAIR_STEP;
+      let target = null;
+      // 先试 D13 增、D11 减；若已经靠近软限位，则自动改为相反方向。
+      if (origin.s + delta <= driver.limits.s[1] && origin.e - delta >= driver.limits.e[0]) {
+        target = { ...origin, s: origin.s + delta, e: origin.e - delta };
+      } else if (origin.s - delta >= driver.limits.s[0] && origin.e + delta <= driver.limits.e[1]) {
+        target = { ...origin, s: origin.s - delta, e: origin.e + delta };
+      }
+      if (!target) throw new Error("当前姿态太靠近软限位，无法安全执行双肩同步测试。");
+
+      const outCommand = "M " + [origin.b, target.s, target.e, SHOULDER_PAIR_MOVE_MS].join(" ");
+      const out = await this.sendLine(outCommand, ["OK", "STOP"], SHOULDER_PAIR_MOVE_MS + 2000);
+      if (out.line === "STOP" || this.pairStopRequested) {
+        this.currentPose = await this.queryPose();
+        return { line: "STOP", origin, target, pose: this.currentPose, outCommand };
+      }
+
+      await delay(SHOULDER_PAIR_HOLD_MS);
+      if (this.pairStopRequested) {
+        this.currentPose = await this.queryPose();
+        return { line: "STOP", origin, target, pose: this.currentPose, outCommand };
+      }
+
+      const backCommand = "M " + [origin.b, origin.s, origin.e, SHOULDER_PAIR_MOVE_MS].join(" ");
+      const back = await this.sendLine(backCommand, ["OK", "STOP"], SHOULDER_PAIR_MOVE_MS + 2000);
+      this.currentPose = back.line === "OK" ? origin : await this.queryPose();
+      return {
+        line: back.line,
+        origin,
+        target,
+        pose: this.currentPose,
+        outCommand,
+        backCommand,
+      };
+    } finally {
+      this.testingPair = false;
+      this.pairStopRequested = false;
     }
   }
 
@@ -1086,6 +1202,15 @@ class ArmSerial {
 
   async stop() {
     if (!this.writer) return;
+    if (this.testingPair) {
+      this.pairStopRequested = true;
+      try {
+        await this.writeRaw("S\n");
+      } catch (_) {
+        // Disconnect race: nothing else to do.
+      }
+      return;
+    }
     if (this.protocol === CALIBRATION_DRIVER.key) {
       if (this.testingPin) {
         try {
@@ -1125,7 +1250,10 @@ class ArmSerial {
       this.currentPose = null;
       this.stopRequested = false;
       this.testingPin = null;
+      this.testingPair = false;
+      this.pairStopRequested = false;
       this.supportsSync = false;
+      this.reportedPins = null;
       this.setState(false);
     }
   }
@@ -1159,25 +1287,29 @@ class ArmSerial {
 
 function updateConnectionUI(connected, message = "") {
   const driver = activeDriver();
+  const calibration = connected && serial?.protocol === CALIBRATION_DRIVER.key;
+  const pinsMatch = !calibration || pinMapMatches(serial?.reportedPins);
+  const writeBlocked = connected ? hardwareWriteBlockReason() : "";
   dom.connectionState.classList.toggle("is-connected", connected);
   dom.connectionState.classList.toggle("is-error", !connected && Boolean(message) && message !== "机械臂未连接");
-  const calibration = serial?.protocol === CALIBRATION_DRIVER.key;
-    dom.statusText.textContent = connected
-    ? `机械臂已连接 · ${calibration
-      ? (serial?.supportsSync ? "IDE 9600 · 三轴同步" : "IDE 9600 · 三轴交替步进")
-      : "ArmStream 115200"}`
+  dom.statusText.textContent = connected
+    ? (calibration && !pinsMatch
+      ? "已连接但引脚错误 · 右肩 D13 未接管"
+      : writeBlocked
+        ? "已连接但固件不同步 · 完整写字已锁定"
+        : `机械臂已连接 · ${calibration ? "IDE 9600 · D13/D11 同步" : "ArmStream 115200"}`)
     : message || "机械臂未连接";
   dom.connectBtn.querySelector("span").textContent = connected ? "断开 USB 串口" : "连接 USB 串口";
   dom.connectBtn.classList.toggle("btn-dark", !connected);
   dom.connectBtn.classList.toggle("btn-secondary", connected);
-  dom.serialNote.classList.toggle("is-good", connected);
-  dom.serialNote.classList.remove("is-bad");
+  dom.serialNote.classList.toggle("is-good", connected && !writeBlocked);
+  dom.serialNote.classList.toggle("is-bad", !connected && Boolean(message) && message !== "机械臂未连接" || Boolean(writeBlocked));
   if (connected) {
-    dom.serialNote.textContent = calibration
-      ? (serial?.supportsSync
-        ? "已识别新版三舵机固件：9600，D9 底座、D13 右肩、D11 左肩。网页发出一条同步指令，三轴按同一进度移动，双肩同时启动、同时到达；急停会立即终止动作。"
-        : "已识别旧版 Arduino IDE 标定固件：9600，每步 5°。网页会让 D9 底座、D13 右肩、D11 左肩逐周期交替前进，两只肩不再等一只走完才动；上传本页新版固件可获得同一帧连续插值。")
-      : "已识别 ArmStream 3：115200，1°步进。点“实机落笔”逐步调低笔尖，每次确认起点后才会写。";
+    dom.serialNote.textContent = writeBlocked
+      ? writeBlocked + " 当前仍可打开“舵机测试”逐口排查，但“实机落笔”和“双肩同步测试”已被安全锁定。"
+      : calibration
+        ? `主板回报：${formatPinMap(serial.reportedPins)}，SYNC 1。已确认 D13 右肩与 D11 左肩都接入；网页每次用一条 M 指令发送，三轴同一进度更新，双肩同时启动、同时到达。`
+        : "已识别 ArmStream 3：115200，D9/D13/D11，1°步进，三轴同帧更新。点“实机落笔”前先移开纸张并确认笔位。";
   } else if (message && message !== "机械臂未连接") {
     dom.serialNote.classList.add("is-bad");
     dom.serialNote.textContent = message;
@@ -1208,14 +1340,17 @@ async function toggleConnection() {
   syncButtons();
   try {
     await serial.connect();
-    toast(
-      serial.protocol === CALIBRATION_DRIVER.key
-        ? (serial.supportsSync
-          ? "已连接新版三舵机固件（9600，三轴同帧同步）。"
-          : "已连接旧版三舵机固件（9600，三轴交替 5°步进）。")
-        : "已连接 ArmStream 3（115200，1°步进）。",
-      "success",
-    );
+    const blocked = hardwareWriteBlockReason();
+    if (blocked) {
+      toast(`已连上串口，但完整写字已锁定：${blocked}`, "error", 8000);
+    } else {
+      toast(
+        serial.protocol === CALIBRATION_DRIVER.key
+          ? "已连接新版三舵机固件：主板确认 D9/D13/D11，D13 与 D11 同帧同步。"
+          : "已连接 ArmStream 3：D9/D13/D11 同帧同步。",
+        "success",
+      );
+    }
   } catch (error) {
     serial.setState(false, error.message || "连接失败");
     toast(`连接失败：${error.message || error}`, "error", 5000);
@@ -1259,10 +1394,52 @@ async function runServoTest() {
   }
 }
 
+async function runShoulderPairTest() {
+  if (!state.connected) {
+    dom.shoulderPairStatus.textContent = "请先连接 USB 串口，并上传使用 D13/D11 的新版固件。";
+    return;
+  }
+  const blocked = hardwareWriteBlockReason();
+  if (blocked) {
+    dom.shoulderPairStatus.textContent = blocked;
+    return;
+  }
+  if (state.testingServo || state.playing || state.connecting) return;
+
+  state.testingServo = true;
+  state.testingPair = true;
+  dom.shoulderPairStatus.textContent =
+    "正在发送双肩同步命令：底座保持不动，D13 与 D11 同时反向移动约 6°，停住再同步回原位。请观察两只蓝色舵机是否同时开始、同时结束。";
+  syncButtons();
+  try {
+    const result = await serial.testShoulderPair();
+    const targetText = `D13 ${result.origin.s}°→${result.target.s}°、D11 ${result.origin.e}°→${result.target.e}°`;
+    if (result.line === "STOP") {
+      dom.shoulderPairStatus.textContent =
+        `双肩同步测试已中止；当前位置 D13 ${result.pose.s}°、D11 ${result.pose.e}°。`;
+      toast("双肩同步测试已中止。", "info");
+    } else {
+      dom.shoulderPairStatus.textContent =
+        `同步完成：${targetText}，两只肩由同一条指令同时启动，再同时回位。` +
+        `实际发送：${result.outCommand}；${result.backCommand}。` +
+        "若机械臂是整体上下抬而不是水平前后，立即停止，不要继续写字。";
+      toast("D13 与 D11 已同时发出反向同步动作并回位。", "success");
+    }
+  } catch (error) {
+    dom.shoulderPairStatus.textContent = `双肩同步测试失败：${error.message || error}`;
+    toast(`双肩同步测试失败：${error.message || error}`, "error", 5000);
+  } finally {
+    state.testingServo = false;
+    state.testingPair = false;
+    syncButtons();
+  }
+}
+
 function syncButtons() {
   const busy = !!placement || state.playing || state.connecting || state.generating || state.testingServo;
   const bad = !state.plan?.commands.length || state.plan.error;
-  dom.playBtn.disabled = !!(busy || bad || !state.connected);
+  const writeBlocked = !!hardwareWriteBlockReason();
+  dom.playBtn.disabled = !!(busy || bad || !hardwareReadyForWrite());
   dom.simulateBtn.disabled = !!(busy || bad);
   dom.connectBtn.disabled = !!busy || !window.isSecureContext || !ArmSerial.isSupported();
   dom.stopBtn.disabled = !state.playing && !state.testingServo;
@@ -1271,15 +1448,18 @@ function syncButtons() {
   }
   dom.servoTestBtn.disabled = !!busy || !window.isSecureContext || !ArmSerial.isSupported();
   dom.runServoTestBtn.disabled = !!busy || !state.connected;
-  dom.testLiftBtn.disabled = !!busy || !state.connected || !(state.lift.s || state.lift.e);
+  dom.testLiftBtn.disabled = !!busy || !hardwareReadyForWrite() || !(state.lift.s || state.lift.e);
   dom.useLift.disabled = !!busy || !state.lift.tested;
   dom.stopBtn.querySelector("span").textContent = state.testingServo
-    ? "停止测试"
+    ? (state.testingPair ? "停止双肩测试" : "停止单口测试")
     : state.run?.mode === "simulate" ? "停止模拟" : "急停";
   document.body.classList.toggle(
     "in-motion",
     state.testingServo || (state.playing && state.run?.mode !== "simulate"),
   );
+  if (dom.runShoulderPairBtn) {
+    dom.runShoulderPairBtn.disabled = !!(busy || writeBlocked || !state.connected);
+  }
 }
 
 function resetLift() {
@@ -1303,6 +1483,13 @@ let lastDirection = "";
 function openPlacement(simulate) {
   if (placement || state.playing || state.connecting || state.generating || state.activeStroke ||
       !state.plan?.commands.length || state.plan.error || (!simulate && (!state.connected || !state.pose))) return;
+  if (!simulate && !hardwareReadyForWrite()) {
+    const reason = hardwareWriteBlockReason();
+    dom.serialNote.classList.add("is-bad");
+    dom.serialNote.textContent = reason;
+    toast(reason, "error", 7000);
+    return;
+  }
   placement = { simulate, pose: poseOf(state.plan.anchor), source: state.plan, plan: state.plan,
     history: [], busy: false, moving: false, cancelled: false };
   dom.positionMode.textContent = simulate ? "模拟 · 不动实机" : "实机 · 手离开连杆";
@@ -1428,7 +1615,7 @@ function confirmPlacement() {
 }
 
 function confirmLiftTest() {
-  if (placement || state.playing || !state.connected || !state.pose || state.activeStroke) return;
+  if (placement || state.playing || !hardwareReadyForWrite() || !state.pose || state.activeStroke) return;
   const { s, e } = state.lift;
   const anchor = poseOf(state.pose);
   const up = hardwarePose({ ...anchor, s: anchor.s + s, e: anchor.e + e });
@@ -1454,7 +1641,7 @@ function confirmLiftTest() {
 async function playPlan(mode, plan, confirmed) {
   const simulate = mode === "simulate", test = mode === "test";
   if (state.playing || state.connecting || state.generating || state.activeStroke || !plan?.commands.length ||
-      plan.error || (!simulate && !state.connected)) return;
+      plan.error || (!simulate && !hardwareReadyForWrite())) return;
   if (!test) {
     if (!placement || confirmed !== placement || placement.plan !== plan || placement.busy ||
         placement.cancelled || placement.simulate !== simulate) return;
@@ -1540,7 +1727,11 @@ async function playPlan(mode, plan, confirmed) {
 
 async function stopDrawing() {
   if (state.testingServo) {
-    dom.servoTestStatus.textContent = "正在停止 D" + dom.testPin.value + " 测试…";
+    if (state.testingPair) {
+      dom.shoulderPairStatus.textContent = "正在停止双肩同步测试…";
+    } else {
+      dom.servoTestStatus.textContent = "正在停止 D" + dom.testPin.value + " 测试…";
+    }
     await serial.stop();
     return;
   }
@@ -1700,6 +1891,7 @@ function init() {
     "sampleLineBtn", "sampleBoxBtn", "sampleTenBtn", "liftS", "liftE", "liftSOut", "liftEOut",
     "useLift", "testLiftBtn", "liftHint", "connectorLegend", "runDialog", "runSummary", "runWarning", "runTitle",
     "servoTestBtn", "servoTestDialog", "closeServoTestBtn", "testPin", "runServoTestBtn", "servoTestStatus",
+    "runShoulderPairBtn", "shoulderPairStatus",
   ].forEach((id) => {
     dom[id] = $(id);
   });
@@ -1780,9 +1972,16 @@ function init() {
   dom.stopBtn.addEventListener("click", stopDrawing);
 
   dom.servoTestBtn.addEventListener("click", () => {
+    const mapping = serial?.protocol === CALIBRATION_DRIVER.key && serial?.reportedPins
+      ? `主板当前回报：${formatPinMap(serial.reportedPins)}${serial.supportsSync ? "，SYNC 1" : "，没有 SYNC 1"}。`
+      : "";
     dom.servoTestStatus.textContent = state.connected
-      ? "选择你实际接线的信号端，再把舵机抬离桌面或脱开连杆后开始测试。"
+      ? mapping + "选择你实际接线的信号端，再把舵机抬离桌面或脱开连杆后开始测试。"
       : "请先关闭 Arduino IDE 串口监视器并连接 USB 串口。";
+    const blocked = hardwareWriteBlockReason();
+    dom.shoulderPairStatus.textContent = blocked ||
+      "已确认识别到 D9/D13/D11 与 SYNC 1。请移开连杆附近障碍物，再点“双肩一起前后测试”。";
+    syncButtons();
     dom.servoTestDialog.showModal();
   });
   dom.closeServoTestBtn.addEventListener("click", () => dom.servoTestDialog.close());
@@ -1799,6 +1998,7 @@ function init() {
     }
   });
   dom.runServoTestBtn.addEventListener("click", runServoTest);
+  dom.runShoulderPairBtn.addEventListener("click", runShoulderPairTest);
 
   dom.firmwareBtn.addEventListener("click", () => dom.firmwareDialog.showModal());
   dom.closeFirmwareBtn.addEventListener("click", () => dom.firmwareDialog.close());
