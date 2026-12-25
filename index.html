@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>笔画工坊 · DrawArm Studio</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="styles.css?v=pen8">
+  <link rel="stylesheet" href="styles.css?v=pen9">
 </head>
 <body>
   <div class="app-shell">
@@ -125,9 +125,9 @@
           <summary>双肩抬笔调试</summary>
           <p>先连接 USB，再让笔尖轻触废纸。仅在两只舵机驱动不同连杆时试调。不要用手硬掰通电的舵机。</p>
           <p>第一次只改一只肩一步。网页会按已识别固件使用 1° 或 5°步进。若压纸就立即急停，恢复后换方向。</p>
-          <label for="liftS">肩 1 · D12 <output id="liftSOut">0°</output></label>
+          <label for="liftS">右肩 1 · D13 <output id="liftSOut">0°</output></label>
           <input id="liftS" type="range" min="-5" max="5" value="0" step="1">
-          <label for="liftE">肩 2 · D11 <output id="liftEOut">0°</output></label>
+          <label for="liftE">左肩 2 · D11 <output id="liftEOut">0°</output></label>
           <input id="liftE" type="range" min="-5" max="5" value="0" step="1">
           <button class="btn btn-secondary btn-wide" id="testLiftBtn" type="button">试抬并放回</button>
           <label class="check-option"><input type="checkbox" id="useLift" disabled>已确认离纸，换笔画时自动抬笔</label>
@@ -303,10 +303,10 @@
       <div class="position-controls">
         <select id="jogDirection" aria-label="肩部调节方向">
           <option value="">选择试降方向</option>
-          <option value="s-">肩 1 · D12 减小一步</option>
-          <option value="s+">肩 1 · D12 增加一步</option>
-          <option value="e-">肩 2 · D11 减小一步</option>
-          <option value="e+">肩 2 · D11 增加一步</option>
+          <option value="s-">右肩 1 · D13 减小一步</option>
+          <option value="s+">右肩 1 · D13 增加一步</option>
+          <option value="e-">左肩 2 · D11 减小一步</option>
+          <option value="e+">左肩 2 · D11 增加一步</option>
         </select>
         <button type="button" class="btn btn-dark" id="jogBtn">试降一步</button>
         <button type="button" class="btn btn-secondary" id="undoJogBtn">撤回一步</button>
@@ -388,13 +388,13 @@
     </div>
     <div class="modal-body">
       <ol class="steps">
-        <li><strong>不用为了使用网页重新烧录。</strong>网页会先识别 Arduino IDE 里的三舵机标定程序（9600 baud），再尝试 ArmStream 3（115200 baud）。</li>
-        <li><strong>Arduino IDE 标定固件：</strong>自动读取 J1/J2/J3 当前角度，用 <code>1/2/3</code> 选关节、<code>+/-</code> 每次移动 5°。网页的试降、回撤、绘制和急停会自动转换成这些指令。</li>
+        <li><strong>先识别 9600 标定固件。</strong>新版固件会在状态里报告 <code>SYNC 1</code>；网页识别到后，底座、右肩 D13、左肩 D11 会按同一条 <code>M 底座 右肩 左肩 毫秒</code> 指令同步插值，两只肩舵机同时启动、同时到达。</li>
+        <li><strong>Arduino IDE 标定固件：</strong>自动读取 J1/J2/J3 当前角度，用 <code>1/2/3</code> 选关节、<code>+/-</code> 每次移动 5°。单关节试降仍可逐步操作；绘制路径使用同步指令，急停会发送停止指令。</li>
         <li><strong>ArmStream 3：</strong>仍支持 <code>M 底座 肩1 肩2 毫秒</code> 连续动作和 1° 定位。只有需要更细步进时才需要<a href="ArmStream/ArmStream.ino" download="ArmStream.ino">下载并上传 ArmStream 3</a>。</li>
-        <li>当前接线为 D9 底座、D12 肩舵机 1（已从 D10 迁移）、D11 肩舵机 2。先让笔尖离纸，关闭 Arduino IDE 串口监视器，再点“连接 USB 串口”。连接时开发板可能回中。</li>
+        <li>当前接线为 D9 底座、D13 右肩舵机 1、D11 左肩舵机 2。先让笔尖离纸，关闭 Arduino IDE 串口监视器，再点“连接 USB 串口”。连接时开发板可能回中。</li>
       </ol>
       <div class="protocol-box">
-        <div><span>Arduino IDE 固件</span><strong>9600 baud · 5°步进</strong></div>
+        <div><span>Arduino IDE 固件</span><strong>9600 baud · 5°步进 · 双肩同步</strong></div>
         <div><span>它的软限位</span><code>底座 25–155° / 肩 60–120° / 55–125°</code></div>
         <div><span>ArmStream 3</span><strong>115200 baud · 1°步进</strong></div>
       </div>
@@ -404,7 +404,7 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="app.js?v=pen8"></script>
+  <script src="app.js?v=pen9"></script>
   <script async src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" onload="refreshIcons()"></script>
 </body>
 </html>

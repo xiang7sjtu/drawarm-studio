@@ -317,8 +317,9 @@ function activeDriver() {
 function validPose(p, driver = activeDriver()) {
   return axes.every(k => {
     const [low, high] = driver.limits[k];
-    return Number.isInteger(p[k]) && p[k] >= low && p[k] <= high &&
-      (driver.angleStep === 1 || p[k] % driver.angleStep === 0);
+    // 急停后的同步插值可以停在任意整数角度；angleStep 决定下一步和目标网格，
+    // 但回读与急停恢复必须接受这个中间位置。
+    return Number.isInteger(p[k]) && p[k] >= low && p[k] <= high;
   });
 }
 function hardwarePose(p, driver = activeDriver()) {
@@ -739,6 +740,7 @@ class ArmSerial {
     this.stopRequested = false;
     this.linkId = 0;
     this.testingPin = null;
+    this.supportsSync = false;
   }
 
   static isSupported() {
@@ -769,6 +771,7 @@ class ArmSerial {
       this.currentPose = null;
       this.stopRequested = false;
       this.testingPin = null;
+      this.supportsSync = false;
       let calibrationError = null;
       let pose = null;
 
@@ -892,6 +895,7 @@ class ArmSerial {
       const match = line.match(/^J([123])\b.*?:\s*(\d+)\s+deg/i);
       if (match) values[Number(match[1])] = Number(match[2]);
     }
+    this.supportsSync = lines.includes("SYNC 1");
     const pose = { b: values[1], s: values[2], e: values[3] };
     if (!axes.every(k => Number.isFinite(pose[k])) || !validPose(pose, CALIBRATION_DRIVER)) {
       throw new Error("未读到 J1/J2/J3 角度");
@@ -1055,13 +1059,24 @@ class ArmSerial {
   }
 
   async moveTo(command) {
-    if (this.protocol === CALIBRATION_DRIVER.key) return this.moveCalibration(command);
+    if (this.protocol === CALIBRATION_DRIVER.key && !this.supportsSync) {
+      return this.moveCalibration(command);
+    }
+    if (this.protocol === CALIBRATION_DRIVER.key) this.stopRequested = false;
     const reply = await this.sendLine(
       "M " + [command.b, command.s, command.e, command.durationMs].join(" "),
       ["OK", "STOP"],
       command.durationMs + 2000,
     );
-    if (reply.line === "OK") this.currentPose = poseOf(command);
+    if (reply.line === "OK") {
+      this.currentPose = poseOf(command);
+    } else if (this.protocol === CALIBRATION_DRIVER.key) {
+      try {
+        this.currentPose = await this.queryCalibrationPose();
+      } catch (_) {
+        // 固件已在停止时保留最后写出的位置；下一次查询会重新同步。
+      }
+    }
     return { line: reply.line, pose: this.currentPose || poseOf(command) };
   }
 
@@ -1071,6 +1086,14 @@ class ArmSerial {
       if (this.testingPin) {
         try {
           await this.writeRaw("X\n");
+        } catch (_) {
+          // Disconnect race: nothing else to do.
+        }
+        return;
+      }
+      if (this.supportsSync) {
+        try {
+          await this.writeRaw("S\n");
         } catch (_) {
           // Disconnect race: nothing else to do.
         }
@@ -1098,6 +1121,7 @@ class ArmSerial {
       this.currentPose = null;
       this.stopRequested = false;
       this.testingPin = null;
+      this.supportsSync = false;
       this.setState(false);
     }
   }
@@ -1133,8 +1157,11 @@ function updateConnectionUI(connected, message = "") {
   const driver = activeDriver();
   dom.connectionState.classList.toggle("is-connected", connected);
   dom.connectionState.classList.toggle("is-error", !connected && Boolean(message) && message !== "机械臂未连接");
+  const calibration = serial?.protocol === CALIBRATION_DRIVER.key;
   dom.statusText.textContent = connected
-    ? `机械臂已连接 · ${serial?.protocol === CALIBRATION_DRIVER.key ? "IDE 9600" : "ArmStream 115200"}`
+    ? `机械臂已连接 · ${calibration
+      ? (serial?.supportsSync ? "IDE 9600 · 双肩同步" : "IDE 9600 · 5°步进")
+      : "ArmStream 115200"}`
     : message || "机械臂未连接";
   dom.connectBtn.querySelector("span").textContent = connected ? "断开 USB 串口" : "连接 USB 串口";
   dom.connectBtn.classList.toggle("btn-dark", !connected);
@@ -1142,8 +1169,10 @@ function updateConnectionUI(connected, message = "") {
   dom.serialNote.classList.toggle("is-good", connected);
   dom.serialNote.classList.remove("is-bad");
   if (connected) {
-    dom.serialNote.textContent = serial?.protocol === CALIBRATION_DRIVER.key
-      ? "已自动识别 Arduino IDE 标定固件：9600，每步 5°，软限位 底座 25–155° / 肩 60–120° / 55–125°。急停会截断尚未发送的步数。"
+    dom.serialNote.textContent = calibration
+      ? (serial?.supportsSync
+        ? "已识别新版三舵机固件：9600，D9 底座、D13 右肩、D11 左肩。网页发出一条同步指令，三轴按同一进度移动，双肩同时启动、同时到达；急停会立即终止动作。"
+        : "已自动识别旧版 Arduino IDE 标定固件：9600，每步 5°，软限位 底座 25–155° / 肩 60–120° / 55–125°。旧固件只能逐关节移动；上传本页新版固件后才会双肩同步。")
       : "已识别 ArmStream 3：115200，1°步进。点“实机落笔”逐步调低笔尖，每次确认起点后才会写。";
   } else if (message && message !== "机械臂未连接") {
     dom.serialNote.classList.add("is-bad");
@@ -1177,7 +1206,9 @@ async function toggleConnection() {
     await serial.connect();
     toast(
       serial.protocol === CALIBRATION_DRIVER.key
-        ? "已连接 Arduino IDE 标定固件（9600，5°步进）。"
+        ? (serial.supportsSync
+          ? "已连接新版三舵机固件（9600，双肩同步）。"
+          : "已连接旧版 Arduino IDE 标定固件（9600，只能逐关节 5°步进）。")
         : "已连接 ArmStream 3（115200，1°步进）。",
       "success",
     );
