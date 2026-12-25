@@ -1,12 +1,12 @@
 // ArmStream 3 · Arduino Uno / 三舵机写字
-// D9 底座 / D10、D11 双肩。上电或串口复位会回中，连接前先移开纸张。
+// D9 底座 / D13、D11 双肩（肩 1 已从 D10 迁到 D13）。上电或串口复位会回中，连接前先移开纸张。
 // 115200 baud，整数角度，每行一条指令。Q 返回最近指令角度，无位置传感器。
 #include <Servo.h>
 #include <stdlib.h>
 #include <string.h>
 
 Servo motors[3];
-const byte pins[] = {9, 10, 11};
+const byte pins[] = {9, 13, 11};
 int pose[] = {90, 90, 90};
 int origin[3], target[3];
 unsigned long started, duration, lastStep;

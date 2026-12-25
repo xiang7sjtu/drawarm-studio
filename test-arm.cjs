@@ -182,7 +182,7 @@ const test = async () => {
               if (input === "p") {
                 send("---------------- 当前状态 ----------------");
                 send("J1 底座回转  D9 : " + angles[0] + " deg   安全范围 25..155   HOME 90");
-                send("J2 肩部主抬 D10: " + angles[1] + " deg   安全范围 60..120   HOME 90");
+                send("J2 肩部主抬 D13: " + angles[1] + " deg   安全范围 60..120   HOME 90");
                 send("J3 肘部连杆 D11: " + angles[2] + " deg   安全范围 55..125   HOME 90");
                 send("-----------------------------------------");
               } else if (/^[123]$/.test(input)) {
