@@ -14,13 +14,14 @@ const STREAM_DRIVER = {
 // 工作区里现有的 Arduino IDE 标定程序：9600 baud，每按一次 +/- 改变 5°。
 const CALIBRATION_DRIVER = {
   key: "calibration",
-  name: "Arduino IDE 标定固件",
+  name: "旧版分组",
   baudRate: 9600,
   angleStep: 5,
   limits: { b: [25, 155], s: [60, 120], e: [55, 125] },
 };
 const SERVO_TEST_PINS = [9, 10, 11, 12, 13];
-const EXPECTED_PIN_MAP = Object.freeze({ b: 9, s: 13, e: 11 });
+const SYNC_DRIVER = { ...CALIBRATION_DRIVER, name: "三轴同步", angleStep: 1 };
+const EXPECTED_PIN_MAP = Object.freeze({ b: 9, s: 12, e: 11 });
 const SHOULDER_PAIR_STEP = 6;
 const SHOULDER_PAIR_MOVE_MS = 1000;
 const SHOULDER_PAIR_HOLD_MS = 650;
@@ -34,6 +35,7 @@ const DEFAULT_CALIB = {
   stepSize: 0.024,
   mirrorX: false,
   invertReach: false,
+  sameDirection: true,
 };
 
 const state = {
@@ -43,6 +45,7 @@ const state = {
   plan: null,
   playing: false,
   pose: null,
+  paper: null,
   trace: null,
   run: null,
   lift: { s: 0, e: 0, tested: false, enabled: false },
@@ -317,7 +320,8 @@ const axes = ["b", "s", "e"];
 function poseOf(p) { return { b: p.b, s: p.s, e: p.e }; }
 function samePose(a, b) { return axes.every(k => a[k] === b[k]); }
 function activeDriver() {
-  return serial?.protocol === CALIBRATION_DRIVER.key ? CALIBRATION_DRIVER : STREAM_DRIVER;
+  if (serial?.protocol !== CALIBRATION_DRIVER.key) return STREAM_DRIVER;
+  return serial.supportsSync ? SYNC_DRIVER : CALIBRATION_DRIVER;
 }
 function pinMapMatches(reportedPins) {
   return Boolean(reportedPins) &&
@@ -329,28 +333,21 @@ function formatPinMap(reportedPins) {
     ? "?"
     : `J${axes.indexOf(key) + 1}→D${reportedPins[key]}`).join("，");
 }
-// 这两个条件用来判断能否执行真正同帧双肩测试；不满足时仍允许实机试写：
-// 1. 固件实际绑定 D9/D13/D11，而不是旧版 D9/D12/D11；
-// 2. 支持单条 M 同步插值，D13 与 D11 才会在同一轮更新。
-// ArmStream 3 源码固定使用 D9/D13/D11，且本来就在同一循环更新三轴。
+function parsePins(line) {
+  const match = line.match(/^PINS\s+D?(\d+)\s+D?(\d+)\s+D?(\d+)$/i);
+  return match ? { b: +match[1], s: +match[2], e: +match[3] } : null;
+}
+
 function hardwareWriteBlockReason() {
   if (!state.connected || !serial) return "请先连接 USB 串口。";
-  if (serial.protocol !== CALIBRATION_DRIVER.key) return "";
+  if (serial.pinConflict) return "主板的 J1–J3 与 PINS 回报不一致，请核对固件。";
   if (!pinMapMatches(serial.reportedPins)) {
-    const actual = formatPinMap(serial.reportedPins);
-    return `主板回报的引脚是 ${actual}，而当前接线要求 D9/D13/D11。` +
-      "右肩 D13 在完整动作中不会受控，请先上传新版三舵机固件并重新连接。";
-  }
-  if (!serial.supportsSync) {
-    return "主板引脚虽然是 D9/D13/D11，但仍是旧版固件（没有回报 SYNC 1），" +
-      "无法保证 D13 与 D11 同一帧同步；可以继续实机写字，但建议上传新版固件后重连。";
+    return `主板引脚：${formatPinMap(serial.reportedPins)}。写字需要 D9 底座、D12 右、D11 左，请核对固件。单口测试仍可用。`;
   }
   return "";
 }
 function hardwareReadyForWrite() {
-  // 引脚/同步检查用于强烈提示，但不能阻止用户实机试写。
-  // 旧固件的“三轴交替步进”和舵机端口测试仍可独立工作。
-  return state.connected && Boolean(state.pose);
+  return Boolean(state.pose) && !hardwareWriteBlockReason();
 }
 function validPose(p, driver = activeDriver()) {
   return axes.every(k => {
@@ -360,24 +357,35 @@ function validPose(p, driver = activeDriver()) {
     return Number.isInteger(p[k]) && p[k] >= low && p[k] <= high;
   });
 }
-function hardwarePose(p, driver = activeDriver()) {
-  if (driver.angleStep === 1) return poseOf(p);
-  return Object.fromEntries(axes.map(k => {
-    const [low, high] = driver.limits[k];
-    return [k, clamp(Math.round(p[k] / driver.angleStep) * driver.angleStep, low, high)];
-  }));
+function quantize(value, step) {
+  return Math.sign(value) * Math.round(Math.abs(value) / step) * step;
+}
+
+// 实机两侧分别驱动主臂和推杆。由一个相对行程生成两个目标，
+// 不把两边的绝对角度分别吸附到 5° 网格，也不单独裁剪碰到限位的一侧。
+function reachOffset(dy, step = activeDriver().angleStep) {
+  const c = state.calib;
+  const distance = dy * c.charSize / 100 * (c.invertReach ? -1 : 1);
+  if (state.paper) {
+    // 两个实测贴纸点形成局部线性近似。50% 竖线的去程从 B 回到 A。
+    const { a, b } = state.paper;
+    const ds = a.s - b.s, de = a.e - b.e;
+    const span = Math.min(Math.abs(ds), Math.abs(de));
+    const progress = quantize(distance * span / 0.4, step) / span;
+    return { s: quantize(ds * progress, step), e: quantize(de * progress, step) };
+  }
+  const reach = quantize(distance * (c.farAngle - c.nearAngle), step);
+  return { s: reach, e: c.sameDirection ? reach : -reach };
 }
 
 function mapPointToPose(point, start = state.strokes[0]?.[0] || point, anchor = state.pose || HOME_POSE) {
   const c = state.calib;
   const scale = c.charSize / 100;
   const dx = (point.x - start.x) * (c.mirrorX ? -1 : 1);
-  const dy = (point.y - start.y) * (c.invertReach ? -1 : 1);
-  const reach = Math.round(dy * (c.farAngle - c.nearAngle) * scale);
-  return { b: anchor.b + Math.round(dx * 2 * c.baseSwing * scale),
-    // 这两个舵机驱动同一套双摇臂并联机构。前后径向伸缩要左右反向协同：
-    // D13 加多少，D11 就减多少；同向相加会互相拧住。底座只负责左右回转。
-    s: anchor.s + reach, e: anchor.e - reach };
+  const step = activeDriver().angleStep;
+  const offset = reachOffset(point.y - start.y, step);
+  return { b: anchor.b + quantize(dx * 2 * c.baseSwing * scale, step),
+    s: anchor.s + offset.s, e: anchor.e + offset.e };
 }
 
 function durationForMove(from, to, speed) {
@@ -392,13 +400,23 @@ function buildPlan(origin = state.pose || HOME_POSE) {
   const lift = state.lift;
   const useLift = lift.enabled && lift.tested && Boolean(lift.s || lift.e);
   const range = Object.fromEntries(axes.map(k => [k, [anchor[k], anchor[k]]]));
-  const plan = { commands, connectors, anchor, start, range, totalMs: 0, error: "", useLift };
+  const plan = { commands, connectors, anchor, start, range, totalMs: 0, error: "", useLift,
+    paired: 0, outOfCalibration: false, step: activeDriver().angleStep };
   if (!start) return plan;
   let last = { ...start, ...anchor };
+  let lostVertical = false;
   function append(p, kind, air = false) {
-    // 标定固件只有 5° 步进和较窄的软限位；预览和实际发送必须使用同一组角度。
-    p = hardwarePose(p);
-    if (!validPose(p)) plan.error = "轨迹超出 0–180°，请缩小字形或调整方向。";
+    if (!validPose(p) && !plan.error) {
+      const { limits } = activeDriver();
+      const key = axes.find(k => !Number.isInteger(p[k]) || p[k] < limits[k][0] || p[k] > limits[k][1]);
+      plan.error = `D${EXPECTED_PIN_MAP[key]} 目标 ${p[key]}° 超出 ${limits[key].join("–")}°，请缩小字形或调整起点。`;
+    }
+    if (!air && state.paper) {
+      const { a, b } = state.paper;
+      if (["s","e"].some(k => p[k] < Math.min(a[k],b[k]) || p[k] > Math.max(a[k],b[k]))) {
+        plan.outOfCalibration = true;
+      }
+    }
     if (samePose(p, last)) {
       if (kind === "draw" && last.kind === "draw") {
         last.x = p.x;
@@ -414,13 +432,24 @@ function buildPlan(origin = state.pose || HOME_POSE) {
     const durationMs = Math.max(slow ? 320 : 45, durationForMove(last, p, slow ? 10 : state.calib.speed));
     if (durationMs > 30000) plan.error = "单段移动超过 30 秒，请缩短笔画间距或调高速度。";
     const cmd = { ...p, kind, durationMs, air };
+    if (kind === "draw" && last.s !== p.s && last.e !== p.e) plan.paired++;
     commands.push(cmd);
     plan.totalMs += durationMs;
     last = cmd;
   }
   const raised = p => ({ ...p, s: p.s + lift.s, e: p.e + lift.e });
   for (const stroke of state.strokes) {
-    const samples = resampleStroke(simplifyRDP(stroke, 0.0045), state.calib.stepSize);
+    const corners = simplifyRDP(stroke, 0.0045);
+    // 例如“十”的上半竖若被取整吞掉，余下的横线与下半竖仍可执行，
+    // 只检查整字的总运动量会遗漏这种变形。
+    for (let i = 1; i < corners.length; i++) {
+      const a = corners[i - 1], b = corners[i];
+      const dy = Math.abs(b.y - a.y);
+      if (dy < 0.05 || Math.abs(b.x - a.x) > dy * 0.2) continue;
+      const from = mapPointToPose(a, start, anchor), to = mapPointToPose(b, start, anchor);
+      if (from.s === to.s && from.e === to.e) lostVertical = true;
+    }
+    const samples = resampleStroke(corners, state.calib.stepSize);
     if (!samples.length) continue;
     const first = { ...samples[0], ...mapPointToPose(samples[0], start, anchor) };
     if (!samePose(last, first)) {
@@ -437,12 +466,16 @@ function buildPlan(origin = state.pose || HOME_POSE) {
       append({ ...p, ...mapPointToPose(p, start, anchor) }, "draw");
     }
   }
-  if (!commands.some(p => p.kind === "draw")) plan.error = "笔迹小于舵机分辨率，请放大字形或增加摆幅。";
+  if (!plan.error && !commands.some(p => p.kind === "draw")) plan.error = "笔迹小于舵机分辨率，请放大字形或增加摆幅。";
+  if (lostVertical) {
+    plan.warning = "部分竖线不足一步，会丢失。请增加字形大小或前后行程。";
+    if (!plan.paired && !plan.error) plan.error = plan.warning;
+  }
   return plan;
 }
 
 function describeRange(plan) {
-  return ["底座", "肩 1", "肩 2"].map((name, i) => {
+  return ["底座 D9", "右 D12", "左 D11"].map((name, i) => {
     const [a,b] = plan.range[axes[i]];
     return name + " " + (a === b ? a : a + "–" + b) + "°";
   }).join(" · ");
@@ -452,12 +485,13 @@ function updatePlanPreview() {
   const plan = state.plan;
   const count = plan.commands.length, gaps = plan.connectors.length;
   const driver = activeDriver();
+  updatePairInfo();
   dom.commandBadge.textContent = count + " 条指令";
   dom.strokeCount.textContent = state.strokes.length;
   dom.pointCount.textContent = plan.start ? count + 1 : 0;
   dom.timeEstimate.textContent = formatDuration(plan.totalMs);
-  dom.penCaption.classList.toggle("problem", !!plan.error);
-  dom.penCaption.textContent = plan.error || (!plan.start ? "请先画一笔或选择试笔示例" :
+  dom.penCaption.classList.toggle("problem", !!(plan.error || plan.warning));
+  dom.penCaption.textContent = plan.error || plan.warning || (!plan.start ? "请先画一笔或选择试笔示例" :
     (state.pose ? "控制器指令范围" : "按中位估算") + " · " + describeRange(plan));
   dom.connectorWarning.hidden = !gaps;
   dom.connectorWarningText.textContent = plan.useLift ?
@@ -466,8 +500,9 @@ function updatePlanPreview() {
   dom.connectorLegend.textContent = plan.useLift ? "计划抬笔移位" : "会落墨的连线";
   document.body.classList.toggle("lift-active", plan.useLift);
   const rows = [
-    ["起笔角度", axes.map(k => plan.anchor[k] + "°").join(" / ")],
-    ["执行方式", driver.name + " · " + driver.baudRate + " · " + driver.angleStep + "°步进"],
+    ["D9 / D12 / D11", axes.map(k => plan.anchor[k] + "°").join(" / ")],
+    ["前后联动", plan.paired ? plan.paired + " 段 · " + pairLabel() : "无前后笔画"],
+    ["执行方式", state.connected ? driver.name + " · " + driver.baudRate + " · " + driver.angleStep + "°" : "未连接 · 仅模拟"],
     ["字形缩放", state.calib.charSize + "%"],
     ["笔画间移动", gaps ? (plan.useLift ? "抬笔 " : "贴纸 ") + gaps + " 次" : "无"],
     ["结束动作", "停在末笔"],
@@ -784,6 +819,7 @@ class ArmSerial {
     this.pairStopRequested = false;
     this.supportsSync = false;
     this.reportedPins = null;
+    this.pinConflict = false;
   }
 
   static isSupported() {
@@ -795,6 +831,7 @@ class ArmSerial {
     state.connected = connected;
     if (!connected) {
       state.pose = null;
+      state.paper = null;
       state.testingPair = false;
       lastDirection = "";
       if (placement) closePlacement();
@@ -819,6 +856,7 @@ class ArmSerial {
       this.pairStopRequested = false;
       this.supportsSync = false;
       this.reportedPins = null;
+      this.pinConflict = false;
       let calibrationError = null;
       let pose = null;
 
@@ -927,6 +965,10 @@ class ArmSerial {
     if (limits.length < 6 || limits[1] < SERVO_MAX || limits[3] < SERVO_MAX || limits[5] < SERVO_MAX) {
       throw new Error("ArmStream 固件尚未开放 0–180° 全行程。");
     }
+    // 旧 ArmStream 3 的版本号相同，必须单独核实引脚。
+    const info = await this.sendLine("I", ["PINS", "ERR"], 1600);
+    this.reportedPins = parsePins(info.line);
+    this.supportsSync = true;
     try {
       return await this.queryPose();
     } catch {
@@ -949,18 +991,10 @@ class ArmSerial {
         if (pin) reportedPins[axes[index - 1]] = Number(pin[1]);
       }
     }
-    for (const line of lines) {
-      const match = line.match(/^PINS\s+D?(\d+)\s+D?(\d+)\s+D?(\d+)$/i);
-      if (match) {
-        reportedPins.b = Number(match[1]);
-        reportedPins.s = Number(match[2]);
-        reportedPins.e = Number(match[3]);
-      }
-    }
+    const pins = lines.map(parsePins).find(Boolean);
+    this.pinConflict = Boolean(pins && axes.some(k => reportedPins[k] != null && reportedPins[k] !== pins[k]));
     this.supportsSync = lines.includes("SYNC 1");
-    this.reportedPins = axes.every(k => Number.isInteger(reportedPins[k]))
-      ? reportedPins
-      : null;
+    this.reportedPins = pins || (axes.every(k => Number.isInteger(reportedPins[k])) ? reportedPins : null);
     const pose = { b: values[1], s: values[2], e: values[3] };
     if (!axes.every(k => Number.isFinite(pose[k])) || !validPose(pose, CALIBRATION_DRIVER)) {
       throw new Error("未读到 J1/J2/J3 角度");
@@ -1005,43 +1039,24 @@ class ArmSerial {
     this.pairStopRequested = false;
     try {
       const origin = poseOf(await this.queryPose());
-      const driver = this.protocol === CALIBRATION_DRIVER.key
-        ? CALIBRATION_DRIVER
-        : STREAM_DRIVER;
-      const delta = SHOULDER_PAIR_STEP;
-      let target = null;
-      // 先试 D13 增、D11 减；若已经靠近软限位，则自动改为相反方向。
-      if (origin.s + delta <= driver.limits.s[1] && origin.e - delta >= driver.limits.e[0]) {
-        target = { ...origin, s: origin.s + delta, e: origin.e - delta };
-      } else if (origin.s - delta >= driver.limits.s[0] && origin.e + delta <= driver.limits.e[1]) {
-        target = { ...origin, s: origin.s - delta, e: origin.e + delta };
+      if (this.pairStopRequested) return { line: "STOP", pose: origin };
+      const issue = hardwareWriteBlockReason();
+      if (issue) throw new Error(issue);
+      const delta = this.supportsSync ? SHOULDER_PAIR_STEP : CALIBRATION_DRIVER.angleStep;
+      const sign = state.calib.sameDirection ? 1 : -1;
+      const target = [delta, -delta].map(d => ({ ...origin, s: origin.s + d, e: origin.e + sign * d }))
+        .find(pose => validPose(pose));
+      if (!target) throw new Error("当前姿态太靠近软限位，请先调整起点。");
+      const move = pose => this.moveTo({ ...pose, durationMs: SHOULDER_PAIR_MOVE_MS });
+      let result = await move(target);
+      if (result.line === "OK" && !this.pairStopRequested) {
+        await delay(SHOULDER_PAIR_HOLD_MS);
+        if (!this.pairStopRequested) result = await move(origin);
       }
-      if (!target) throw new Error("当前姿态太靠近软限位，无法安全执行双肩同步测试。");
-
-      const outCommand = "M " + [origin.b, target.s, target.e, SHOULDER_PAIR_MOVE_MS].join(" ");
-      const out = await this.sendLine(outCommand, ["OK", "STOP"], SHOULDER_PAIR_MOVE_MS + 2000);
-      if (out.line === "STOP" || this.pairStopRequested) {
-        this.currentPose = await this.queryPose();
-        return { line: "STOP", origin, target, pose: this.currentPose, outCommand };
-      }
-
-      await delay(SHOULDER_PAIR_HOLD_MS);
-      if (this.pairStopRequested) {
-        this.currentPose = await this.queryPose();
-        return { line: "STOP", origin, target, pose: this.currentPose, outCommand };
-      }
-
-      const backCommand = "M " + [origin.b, origin.s, origin.e, SHOULDER_PAIR_MOVE_MS].join(" ");
-      const back = await this.sendLine(backCommand, ["OK", "STOP"], SHOULDER_PAIR_MOVE_MS + 2000);
-      this.currentPose = back.line === "OK" ? origin : await this.queryPose();
-      return {
-        line: back.line,
-        origin,
-        target,
-        pose: this.currentPose,
-        outCommand,
-        backCommand,
-      };
+      const pose = await this.queryPose();
+      const stopped = this.pairStopRequested || result.line === "STOP";
+      if (!stopped && !samePose(pose, origin)) throw new Error("测试后指令角度未回到起点，请检查笔位。");
+      return { line: stopped ? "STOP" : "OK", origin, target, pose };
     } finally {
       this.testingPair = false;
       this.pairStopRequested = false;
@@ -1095,10 +1110,6 @@ class ArmSerial {
       window.clearTimeout(pending.timer);
       this.pending = null;
       pending.reject(new Error(line === "BUSY" ? "控制器正在执行其他动作" : "Arduino 返回 ERR"));
-    } else if (line === "STOP" && !pending.expected.some(token => token === "STOP")) {
-      window.clearTimeout(pending.timer);
-      this.pending = null;
-      pending.resolve({ line, lines: pending.lines });
     }
   }
 
@@ -1133,54 +1144,56 @@ class ArmSerial {
     return waiter;
   }
 
-  async selectCalibrationJoint(index) {
-    await this.sendLine(
-      String(index),
-      [line => new RegExp(`J${index}\\s*$`).test(line)],
-      1200,
-    );
-  }
-
-  async nudgeCalibrationJoint(index, direction) {
-    const reply = await this.sendLine(
-      direction,
-      [line => new RegExp(`^J${index}\\s*->\\s*\\d+\\s+deg`).test(line)],
-      1200,
-    );
-    const match = reply.line.match(/^J([123])\s*->\s*(\d+)\s+deg/);
-    if (!match || Number(match[1]) !== index) throw new Error("马达角度回执不完整");
-    this.currentPose[axes[index - 1]] = Number(match[2]);
-  }
-
+  // 旧 9600 固件按字符执行。把一小步的双肩紧挨着放在同一次 USB 写入中，
+  // 收齐这一步每个关节的真实回执才发下一步，不提前排队发送整笔。
   async moveCalibration(target) {
-    if (!this.currentPose) this.currentPose = await this.queryCalibrationPose();
-    const pose = poseOf(this.currentPose);
-    const wanted = hardwarePose(target, CALIBRATION_DRIVER);
+    const step = CALIBRATION_DRIVER.angleStep;
+    const start = poseOf(this.currentPose);
+    const steps = axes.map(k => (target[k] - start[k]) / step);
+    if (!steps.every(Number.isInteger)) throw new Error("旧固件每步为 5°，请重新确认起点。");
+    const count = Math.max(...steps.map(Math.abs));
+    const interval = count ? target.durationMs / count : 0;
     this.stopRequested = false;
-
-    // 旧标定固件只能选轴后发送 +/-，而且单条指令会阻塞约 25 ms。
-    // 每个循环给仍需移动的各轴各发送一步，让 D9、D13、D11 交替连续前进，
-    // 而不是把一只肩全部走完才轮到另一只。每次都等待真实角度回显。
-    const deltas = axes.map(key => wanted[key] - pose[key]);
-    if (deltas.some(delta => delta % CALIBRATION_DRIVER.angleStep !== 0)) {
-      throw new Error("角度不是 5° 的整数倍");
-    }
-    while (axes.some(key => wanted[key] !== pose[key])) {
-      for (let index = 0; index < axes.length; index += 1) {
-        const key = axes[index];
-        const delta = wanted[key] - pose[key];
-        if (!delta) continue;
-        if (this.stopRequested) return { line: "STOP", pose: poseOf(pose) };
-        await this.selectCalibrationJoint(index + 1);
-        if (this.stopRequested) return { line: "STOP", pose: poseOf(pose) };
-        await this.nudgeCalibrationJoint(index + 1, delta > 0 ? "+" : "-");
-        pose[key] = this.currentPose[key];
+    for (let n = 1; n <= count; n++) {
+      if (this.stopRequested) break;
+      const started = Date.now();
+      const expected = [];
+      let group = "";
+      for (const i of [1, 2, 0]) {
+        const key = axes[i];
+        const angle = start[key] + quantize(steps[i] * n / count, 1) * step;
+        if (angle === this.currentPose[key]) continue;
+        group += String(i + 1) + (angle > this.currentPose[key] ? "+" : "-");
+        expected.push({ index: i + 1, key, angle });
+      }
+      const replies = [];
+      const complete = line => {
+        const match = line.match(/^J([123])\s*->\s*(\d+)\s+deg/);
+        if (match) replies.push({ index: +match[1], angle: +match[2] });
+        return replies.length === expected.length;
+      };
+      const reply = await this.sendLine(group, [complete, "STOP"], 1800);
+      if (reply.line === "STOP") { this.stopRequested = true; break; }
+      for (const [i, item] of expected.entries()) {
+        if (replies[i].index !== item.index || replies[i].angle !== item.angle) {
+          throw new Error(`J${item.index} 角度回执不符，已停止后续动作。`);
+        }
+        this.currentPose[item.key] = item.angle;
+      }
+      // 老固件不会处理时长。扣除串口往返耗时后补足本步的时间，
+      // 避免刚刚迈出一步就立刻反转，同时保证停止时不排队下一步。
+      for (let ms = interval - (Date.now() - started); ms > 0 && !this.stopRequested; ms -= 40) {
+        await delay(Math.min(ms, 40));
       }
     }
-    return { line: this.stopRequested ? "STOP" : "OK", pose: poseOf(pose) };
+    return { line: this.stopRequested ? "STOP" : "OK", pose: poseOf(this.currentPose) };
   }
 
   async moveTo(command) {
+    const issue = hardwareWriteBlockReason();
+    if (issue) throw new Error(issue);
+    if (!this.currentPose || !validPose(command) || !Number.isInteger(command.durationMs) ||
+        command.durationMs < 30 || command.durationMs > 30000) throw new Error("无效的运动指令");
     if (this.protocol === CALIBRATION_DRIVER.key && !this.supportsSync) {
       return this.moveCalibration(command);
     }
@@ -1206,12 +1219,8 @@ class ArmSerial {
     if (!this.writer) return;
     if (this.testingPair) {
       this.pairStopRequested = true;
-      try {
-        await this.writeRaw("S\n");
-      } catch (_) {
-        // Disconnect race: nothing else to do.
-      }
-      return;
+      // 查询起点或停顿时没有长动作，不让额外的 STOP 污染后续位置查询。
+      if (!this.pending?.expected.includes("OK") && this.supportsSync) return;
     }
     if (this.protocol === CALIBRATION_DRIVER.key) {
       if (this.testingPin) {
@@ -1287,19 +1296,25 @@ class ArmSerial {
   }
 }
 
+function pairLabel() {
+  if (state.paper) {
+    const { a, b } = state.paper;
+    return `贴纸标定 · 右${a.s-b.s}° / 左${a.e-b.e}°`;
+  }
+  return state.calib.sameDirection ? "两侧同增同减" : "两侧一增一减";
+}
+
+function connectionMode() {
+  return serial.supportsSync ? "D11 + D12 · 1° 同步" : "D11 + D12 · 5° 分组";
+}
+
 function updateConnectionUI(connected, message = "") {
   const driver = activeDriver();
-  const calibration = connected && serial?.protocol === CALIBRATION_DRIVER.key;
-  const pinsMatch = !calibration || pinMapMatches(serial?.reportedPins);
   const writeBlocked = connected ? hardwareWriteBlockReason() : "";
-  dom.connectionState.classList.toggle("is-connected", connected);
-  dom.connectionState.classList.toggle("is-error", !connected && Boolean(message) && message !== "机械臂未连接");
+  dom.connectionState.classList.toggle("is-connected", connected && !writeBlocked);
+  dom.connectionState.classList.toggle("is-error", Boolean(writeBlocked || (!connected && message && message !== "机械臂未连接")));
   dom.statusText.textContent = connected
-    ? (calibration && !pinsMatch
-      ? "已连接但引脚错误 · 右肩 D13 未接管"
-      : writeBlocked
-        ? "已连接但固件不同步 · 可实机试写"
-        : `机械臂已连接 · ${calibration ? "IDE 9600 · D13/D11 同步" : "ArmStream 115200"}`)
+    ? (writeBlocked ? "已连接 · 请核对引脚" : connectionMode())
     : message || "机械臂未连接";
   dom.connectBtn.querySelector("span").textContent = connected ? "断开 USB 串口" : "连接 USB 串口";
   dom.connectBtn.classList.toggle("btn-dark", !connected);
@@ -1307,11 +1322,10 @@ function updateConnectionUI(connected, message = "") {
   dom.serialNote.classList.toggle("is-good", connected && !writeBlocked);
   dom.serialNote.classList.toggle("is-bad", !connected && Boolean(message) && message !== "机械臂未连接" || Boolean(writeBlocked));
   if (connected) {
-    dom.serialNote.textContent = writeBlocked
-      ? writeBlocked + " “实机落笔”仍可使用；只有“双肩同步测试”会等待正确的 D13/D11 同步固件。"
-      : calibration
-        ? `主板回报：${formatPinMap(serial.reportedPins)}，SYNC 1。已确认 D13 右肩与 D11 左肩都接入；网页每次用一条 M 指令发送，三轴同一进度更新，双肩同时启动、同时到达。`
-        : "已识别 ArmStream 3：115200，D9/D13/D11，1°步进，三轴同帧更新。点“实机落笔”前先移开纸张并确认笔位。";
+    dom.serialNote.textContent = writeBlocked || (`主板回报 ${formatPinMap(serial.reportedPins)}。` +
+      (serial.supportsSync
+        ? "每段用一条 M 指令控制三轴。"
+        : "旧固件按 5° 分组，左右相邻执行，有时间差。支持实机写字。"));
   } else if (message && message !== "机械臂未连接") {
     dom.serialNote.classList.add("is-bad");
     dom.serialNote.textContent = message;
@@ -1343,16 +1357,7 @@ async function toggleConnection() {
   try {
     await serial.connect();
     const blocked = hardwareWriteBlockReason();
-    if (blocked) {
-      toast(`已连上串口，实机写字可用；注意：${blocked}`, "info", 8000);
-    } else {
-      toast(
-        serial.protocol === CALIBRATION_DRIVER.key
-          ? "已连接新版三舵机固件：主板确认 D9/D13/D11，D13 与 D11 同帧同步。"
-          : "已连接 ArmStream 3：D9/D13/D11 同帧同步。",
-        "success",
-      );
-    }
+    toast(blocked || "已连接 · " + connectionMode(), blocked ? "error" : "success", 5000);
   } catch (error) {
     serial.setState(false, error.message || "连接失败");
     toast(`连接失败：${error.message || error}`, "error", 5000);
@@ -1384,8 +1389,8 @@ async function runServoTest() {
       toast(`D${pin} 测试已中止。`, "info");
     } else {
       dom.servoTestStatus.textContent =
-        `D${pin} 测试完成，已输出回中信号。若舵机动了，说明这个口能驱动该舵机；若完全不动，换一个口再测。`;
-      toast(`D${pin} 已完成摆动并回中。`, "success");
+        `D${pin} 测试完成，控制器已结束测试。请目测实际摆动。`;
+      toast(`D${pin} 已结束测试。`, "success");
     }
   } catch (error) {
     dom.servoTestStatus.textContent = `D${pin} 测试失败：${error.message || error}`;
@@ -1396,44 +1401,48 @@ async function runServoTest() {
   }
 }
 
+function updatePairInfo() {
+  dom.sameDirection.value = dom.pairDirection.value = state.calib.sameDirection ? "same" : "opposite";
+  dom.pairInfo.textContent = state.paper
+    ? pairLabel() + "。按两点间的角度差估算前后行程，仅用于本次连接。"
+    : "试竖线时只动两侧。若笔尖明显升降，请停下，离纸后换一种配合方式再测试。";
+  dom.pairModeHint.textContent = serial?.supportsSync
+    ? "底座保持不动。两侧用一条 M 指令各走 6°，短暂停留后回位。"
+    : state.connected ? "底座保持不动。旧固件将两侧各走 5° 的指令分组发送，依次执行，短暂停留后回位。"
+      : "连接后将按固件能力选择 5° 分组或 1° 同步。";
+  if (state.paper) dom.pairModeHint.textContent += "此处等幅测试。按标定比例试走请用“竖线往返”。";
+}
+
 async function runShoulderPairTest() {
-  if (!state.connected) {
-    dom.shoulderPairStatus.textContent = "请先连接 USB 串口，并上传使用 D13/D11 的新版固件。";
-    return;
-  }
   const blocked = hardwareWriteBlockReason();
   if (blocked) {
     dom.shoulderPairStatus.textContent = blocked;
     return;
   }
   if (state.testingServo || state.playing || state.connecting) return;
-
   state.testingServo = true;
   state.testingPair = true;
-  dom.shoulderPairStatus.textContent =
-    "正在发送双肩同步命令：底座保持不动，D13 与 D11 同时反向移动约 6°，停住再同步回原位。请观察两只蓝色舵机是否同时开始、同时结束。";
+  dom.shoulderPairStatus.textContent = connectionMode() + " · 正在测试，请观察两侧摇杆与笔尖。";
   syncButtons();
   try {
     const result = await serial.testShoulderPair();
-    const targetText = `D13 ${result.origin.s}°→${result.target.s}°、D11 ${result.origin.e}°→${result.target.e}°`;
+    if (!state.connected) return;
+    state.pose = poseOf(result.pose);
     if (result.line === "STOP") {
-      dom.shoulderPairStatus.textContent =
-        `双肩同步测试已中止；当前位置 D13 ${result.pose.s}°、D11 ${result.pose.e}°。`;
-      toast("双肩同步测试已中止。", "info");
+      resetLift();
+      dom.shoulderPairStatus.textContent = `已停止。指令位置为右 D12 ${result.pose.s}°、左 D11 ${result.pose.e}°。`;
     } else {
+      const { origin, target } = result;
       dom.shoulderPairStatus.textContent =
-        `同步完成：${targetText}，两只肩由同一条指令同时启动，再同时回位。` +
-        `实际发送：${result.outCommand}；${result.backCommand}。` +
-        "若机械臂是整体上下抬而不是水平前后，立即停止，不要继续写字。";
-      toast("D13 与 D11 已同时发出反向同步动作并回位。", "success");
+        `右 D12 ${origin.s}°→${target.s}°、左 D11 ${origin.e}°→${target.e}°，已回读起点。请目测笔尖是否前后移动。`;
     }
   } catch (error) {
-    dom.shoulderPairStatus.textContent = `双肩同步测试失败：${error.message || error}`;
-    toast(`双肩同步测试失败：${error.message || error}`, "error", 5000);
+    dom.shoulderPairStatus.textContent = "双肩测试中断 · " + error.message;
+    if (serial.connected) await serial.disconnect();
   } finally {
     state.testingServo = false;
     state.testingPair = false;
-    syncButtons();
+    rebuildPlan();
   }
 }
 
@@ -1450,6 +1459,14 @@ function syncButtons() {
   }
   dom.servoTestBtn.disabled = !!busy || !window.isSecureContext || !ArmSerial.isSupported();
   dom.runServoTestBtn.disabled = !!busy || !state.connected;
+  dom.testPin.disabled = dom.closeServoTestBtn.disabled = dom.pairDirection.disabled = !!busy;
+  dom.sameDirection.disabled = !!busy;
+  dom.stopTestBtn.hidden = !state.testingServo;
+  if (dom.clearPaperBtn) {
+    dom.clearPaperBtn.hidden = !state.paper;
+    dom.clearPaperBtn.disabled = !!busy;
+    dom.nearAngle.disabled = dom.farAngle.disabled = !!busy || !!state.paper;
+  }
   dom.testLiftBtn.disabled = !!busy || !hardwareReadyForWrite() || !(state.lift.s || state.lift.e);
   dom.useLift.disabled = !!busy || !state.lift.tested;
   dom.stopBtn.querySelector("span").textContent = state.testingServo
@@ -1486,16 +1503,17 @@ function openPlacement(simulate) {
   if (placement || state.playing || state.connecting || state.generating || state.activeStroke ||
       !state.plan?.commands.length || state.plan.error || (!simulate && (!state.connected || !state.pose))) return;
   if (!simulate && !hardwareReadyForWrite()) {
-    toast("请先连接 USB 串口。", "error");
+    toast(hardwareWriteBlockReason() || "请重新连接 USB 串口。", "error");
     return;
   }
   placement = { simulate, pose: poseOf(state.plan.anchor), source: state.plan, plan: state.plan,
     history: [], busy: false, moving: false, cancelled: false };
+  dom.paperGuide.open = false;
   dom.positionMode.textContent = simulate ? "模拟 · 不动实机" : "实机 · 手离开连杆";
   const step = activeDriver().angleStep;
   dom.positionHelp.textContent = simulate
-    ? "模拟只改变屏幕上的角度。可试降一步，也可以直接确认预览笔迹。"
-    : `已贴纸可直接确认。否则选一只肩，每次只动 ${step}°，停住看笔尖。方向反了就撤回换向。看不出变化时先停止，别连续点。`;
+    ? "模拟只改变屏幕上的角度。可微调一步，也可以直接确认预览笔迹。"
+    : `已贴纸可直接确认。微调每步 ${step}°，可选双肩或单侧。方向反了就撤回，顶紧立即停止。`;
   dom.jogDirection.value = simulate ? "s-" : lastDirection;
   dom.confirmPositionBtn.textContent = simulate ? "确认起点并模拟" : "确认起点并写字";
   syncButtons();
@@ -1505,11 +1523,38 @@ function openPlacement(simulate) {
 
 function nextStep(p) {
   const d = dom.jogDirection.value;
-  if (!/^[se][+-]$/.test(d) || p.history.length >= STEP_LIMIT) return null;
+  if (!/^[sep][+-]$/.test(d) || p.history.length >= STEP_LIMIT) return null;
   const target = poseOf(p.pose);
   const step = p.simulate && !state.connected ? STREAM_DRIVER.angleStep : activeDriver().angleStep;
-  target[d[0]] += d[1] === "+" ? step : -step;
+  const delta = d[1] === "+" ? step : -step;
+  if (d[0] === "p") {
+    target.s += delta;
+    target.e += state.calib.sameDirection ? delta : -delta;
+  } else target[d[0]] += delta;
   return validPose(target) ? target : null;
+}
+
+// A、B 由操作者目测确认接触，来自已回读的指令角度，记录本身不会运动。
+function markPaperPoint(which) {
+  const p = placement;
+  if (!p || p.simulate || p.busy || p.cancelled || !hardwareReadyForWrite()) return;
+  if (which === "a") {
+    p.paperA = poseOf(p.pose);
+    p.history.length = 0;
+    dom.jogDirection.value = "p+";
+  } else if (which === "b") {
+    const a = p.paperA, b = poseOf(p.pose);
+    if (!a || a.b !== b.b || a.s === b.s || a.e === b.e) return;
+    state.paper = { a, b };
+    state.calib.sameDirection = (a.s - b.s) * (a.e - b.e) > 0;
+    state.calib.invertReach = dom.invertReach.checked = false;
+    resetLift();
+    p.paperA = null;
+    p.history.length = 0;
+    p.plan = buildPlan(b);
+    updatePairInfo();
+  }
+  renderPlacement();
 }
 
 function renderPlacement() {
@@ -1520,7 +1565,13 @@ function renderPlacement() {
   dom.jogDirection.disabled = busy;
   dom.jogBtn.disabled = busy || !step;
   dom.undoJogBtn.disabled = busy || !history.length;
-  dom.confirmPositionBtn.disabled = busy || !!plan.error || !plan.commands.length;
+  dom.confirmPositionBtn.disabled = busy || !!p.paperA || !!plan.error || !plan.commands.length;
+  dom.paperGuide.hidden = p.simulate;
+  dom.markPaperA.disabled = busy;
+  dom.markPaperB.disabled = busy || !p.paperA || p.paperA.s === pose.s || p.paperA.e === pose.e;
+  dom.paperStatus.textContent = p.paperA
+    ? `A 已记下（右 ${p.paperA.s}°，左 ${p.paperA.e}°）。双肩移动一步，必要时单侧微调。笔尖在另一处轻触纸面后记 B。`
+    : state.paper ? pairLabel() + "。从 B 起笔，50% 竖线默认按 B → A → B 走。" : "两个位置都需要手动确认贴纸。记录位置不会驱动马达。";
   dom.cancelPositionBtn.disabled = p.cancelled;
   dom.cancelPositionBtn.textContent = p.cancelled ? "正在停止" : busy ? "停止" : "取消";
   dom.cancelPositionBtn.classList.toggle("btn-danger", busy);
@@ -1528,10 +1579,16 @@ function renderPlacement() {
   const note = busy ? "正在微调…" : history.length >= STEP_LIMIT ? "已达 5 步，请检查笔位" :
     !step && dom.jogDirection.value ? "方向超限" : "已调 " + history.length + " / " + STEP_LIMIT + " 步";
   dom.positionStatus.textContent = note + "　" + (p.simulate ? "模拟" : "指令") +
-    "角度 · 底座 " + pose.b + "° / 肩 1 " + pose.s + "° / 肩 2 " + pose.e + "°";
+    "角度 · D9 " + pose.b + "° / 右 D12 " + pose.s + "° / 左 D11 " + pose.e + "°";
   dom.positionRange.textContent = "写字范围 · " + describeRange(plan) + "。从这里开始，写完停在末笔。";
-  dom.positionWarning.hidden = !plan.error && !plan.connectors.length;
-  dom.positionWarning.textContent = plan.error || dom.connectorWarningText.textContent;
+  const notices = plan.warning ? [plan.warning] : [];
+  if (plan.outOfCalibration) notices.push("轨迹超出 A、B 之间的实测范围，请缩小字形或重新标定。");
+  if (plan.connectors.length) notices.push(plan.useLift ? "换笔画时将抬笔移位。" : "笔画之间的连线也会落墨。");
+  if (state.paper && plan.step === 5 && Math.abs(state.paper.a.s - state.paper.b.s) !== Math.abs(state.paper.a.e - state.paper.b.e)) {
+    notices.push("两侧行程不等，旧固件会为行程较长的一侧补走 5° 小步。");
+  }
+  dom.positionWarning.textContent = plan.error || notices.join(" ");
+  dom.positionWarning.hidden = !dom.positionWarning.textContent;
 }
 
 function closePlacement() {
@@ -1578,7 +1635,7 @@ async function jogPen(undo = false) {
       state.pose = after;
       if (reply.line !== "OK") p.cancelled = true;
       if (p.cancelled) return;
-      if (!samePose(after, hardwarePose(target))) throw new Error("微调角度不符，请检查笔位");
+      if (!samePose(after, target)) throw new Error("微调角度不符，请检查笔位");
     }
     if (placement !== p || p.cancelled) return;
     if (undo) p.history.pop();
@@ -1604,11 +1661,12 @@ async function jogPen(undo = false) {
 function confirmPlacement() {
   const p = placement;
   if (!p || !dom.positionDialog.open || p.busy || p.cancelled || p.source !== state.plan ||
-      p.plan.error || !p.plan.commands.length || (!p.simulate && !state.connected)) return;
+      p.paperA || p.plan.error || !p.plan.commands.length || (!p.simulate && !state.connected)) return;
   if (!p.simulate && p.history.length) {
     const prev = p.history.at(-1);
+    const pair = p.pose.s !== prev.s && p.pose.e !== prev.e;
     const axis = p.pose.s !== prev.s ? "s" : "e";
-    lastDirection = axis + (p.pose[axis] > prev[axis] ? "+" : "-");
+    lastDirection = (pair ? "p" : axis) + (p.pose[axis] > prev[axis] ? "+" : "-");
   }
   return playPlan(p.simulate ? "simulate" : "write", p.plan, p);
 }
@@ -1617,7 +1675,7 @@ function confirmLiftTest() {
   if (placement || state.playing || !hardwareReadyForWrite() || !state.pose || state.activeStroke) return;
   const { s, e } = state.lift;
   const anchor = poseOf(state.pose);
-  const up = hardwarePose({ ...anchor, s: anchor.s + s, e: anchor.e + e });
+  const up = { ...anchor, s: anchor.s + s, e: anchor.e + e };
   if (!validPose(up) || (!s && !e)) return toast("请选择有效的微调角度。", "error");
   if (samePose(up, anchor)) return toast(`当前固件每步 ${activeDriver().angleStep}°，请调大试抬幅度。`, "error");
   const plan = { anchor, commands: [
@@ -1660,6 +1718,9 @@ async function playPlan(mode, plan, confirmed) {
     if (!simulate) {
       const pose = await serial.queryPose();
       state.pose = pose;
+      const issue = hardwareWriteBlockReason();
+      if (issue) throw new Error(issue);
+      if (plan.step && activeDriver().angleStep !== plan.step) throw new Error("固件步进已改变，请重新确认。");
       if (!samePose(pose, plan.anchor)) throw new Error("起笔角度已变化，请重新检查范围");
     }
     const phases = { lift: "抬笔", travel: "移到下一笔", lower: "落笔", draw: "写字", connector: "贴纸连线" };
@@ -1667,7 +1728,8 @@ async function playPlan(mode, plan, confirmed) {
       if (run.cancelled) break;
       if (!validPose(cmd) || !Number.isInteger(cmd.durationMs) || cmd.durationMs < 30 || cmd.durationMs > 30000)
         throw new Error("指令超出范围");
-      dom.progressLabel.textContent = (simulate ? "模拟 · " : "实机 · ") + phases[cmd.kind];
+      dom.progressLabel.textContent = (simulate ? "模拟 · " : "实机 · ") + phases[cmd.kind] +
+        `　右 D12 ${cmd.s}° / 左 D11 ${cmd.e}°`;
       if (simulate) {
         await new Promise(resolve => {
           const timer = setTimeout(resolve, cmd.durationMs);
@@ -1757,11 +1819,12 @@ function switchMode(mode) {
 
 const samples = {
   "一": [[.20,.5],[.80,.5]],
-  "十": [[.5,.5],[.14,.5],[.86,.5],[.5,.5],[.5,.10],[.5,.90]],
+  "丨": [[.5,.10],[.5,.90],[.5,.10]],
+  "十": [[.5,.10],[.5,.5],[.14,.5],[.86,.5],[.5,.5],[.5,.90],[.5,.10]],
   "口": [[.18,.16],[.82,.16],[.82,.84],[.18,.84],[.18,.16]],
-  "大": [[.50,.35],[.50,.10],[.50,.35],[.14,.35],[.86,.35],
+  "大": [[.50,.10],[.50,.35],[.14,.35],[.86,.35],
           [.50,.35],[.46,.53],[.34,.72],[.12,.88],[.34,.72],[.46,.53],
-          [.50,.35],[.59,.55],[.71,.73],[.88,.87]],
+          [.50,.35],[.59,.55],[.71,.73],[.88,.87],[.71,.73],[.59,.55],[.50,.35],[.50,.10]],
 };
 
 function glyph(name) {
@@ -1774,10 +1837,11 @@ function loadSample(name, notify = true) {
   state.activeStroke = null;
   state.strokes = glyph(name);
   Object.assign(state.calib, { charSize: 50, baseSwing: line ? 10 : 30,
-    nearAngle: 70, farAngle: 110, speed: line ? 2 : 15, stepSize: 0.024 });
+    nearAngle: name === "丨" ? 78 : 70, farAngle: name === "丨" ? 102 : 110,
+    speed: line ? 2 : name === "丨" ? 8 : 15, stepSize: 0.024 });
   syncCalibrationControls();
   rebuildPlan();
-  if (notify) toast("已载入“" + name + "”，先点模拟试写查看路线。");
+  if (notify) toast("已载入“" + (name === "丨" ? "竖线往返" : name) + "”，先点模拟试写查看路线。");
 }
 
 function loadSampleDa() { loadSample("大"); }
@@ -1864,7 +1928,22 @@ function bindCalibration() {
     state.calib.invertReach = dom.invertReach.checked;
     rebuildPlan();
   });
+  for (const select of [dom.sameDirection, dom.pairDirection]) {
+    select.addEventListener("change", () => {
+      state.calib.sameDirection = select.value === "same";
+      state.paper = null;
+      resetLift();
+      rebuildPlan();
+      dom.shoulderPairStatus.textContent = pairLabel() + "。设置已同步到写字轨迹，尚未发送动作。";
+    });
+  }
+  dom.clearPaperBtn.addEventListener("click", () => {
+    state.paper = null;
+    resetLift();
+    rebuildPlan();
+  });
   dom.resetCalibBtn.addEventListener("click", () => {
+    state.paper = null;
     resetLift();
     state.calib = { ...DEFAULT_CALIB };
     syncCalibrationControls();
@@ -1890,7 +1969,9 @@ function init() {
     "sampleLineBtn", "sampleBoxBtn", "sampleTenBtn", "liftS", "liftE", "liftSOut", "liftEOut",
     "useLift", "testLiftBtn", "liftHint", "connectorLegend", "runDialog", "runSummary", "runWarning", "runTitle",
     "servoTestBtn", "servoTestDialog", "closeServoTestBtn", "testPin", "runServoTestBtn", "servoTestStatus",
-    "runShoulderPairBtn", "shoulderPairStatus",
+    "runShoulderPairBtn", "shoulderPairStatus", "stopTestBtn", "sampleVerticalBtn",
+    "sameDirection", "pairDirection", "pairInfo", "pairModeHint",
+    "markPaperA", "markPaperB", "paperGuide", "paperStatus", "clearPaperBtn",
   ].forEach((id) => {
     dom[id] = $(id);
   });
@@ -1936,6 +2017,8 @@ function init() {
   dom.playBtn.addEventListener("click", () => openPlacement(false));
   dom.simulateBtn.addEventListener("click", () => openPlacement(true));
   dom.jogDirection.addEventListener("change", renderPlacement);
+  dom.markPaperA.addEventListener("click", () => markPaperPoint("a"));
+  dom.markPaperB.addEventListener("click", () => markPaperPoint("b"));
   dom.jogBtn.addEventListener("click", () => jogPen());
   dom.undoJogBtn.addEventListener("click", () => jogPen(true));
   dom.cancelPositionBtn.addEventListener("click", cancelPlacement);
@@ -1946,6 +2029,7 @@ function init() {
   });
   dom.testLiftBtn.addEventListener("click", confirmLiftTest);
   dom.sampleLineBtn.addEventListener("click", () => loadSample("一"));
+  dom.sampleVerticalBtn.addEventListener("click", () => loadSample("丨"));
   dom.sampleTenBtn.addEventListener("click", () => loadSample("十"));
   dom.sampleBoxBtn.addEventListener("click", () => loadSample("口"));
   for (const name of ["liftS", "liftE"]) {
@@ -1962,30 +2046,31 @@ function init() {
     rebuildPlan();
   });
   window.addEventListener("keydown", event => {
-    if (event.key === "Escape" && state.playing) void stopDrawing();
+    if (event.key === "Escape" && (state.playing || state.testingServo)) {
+      event.preventDefault();
+      void stopDrawing();
+    }
   });
   window.addEventListener("pagehide", () => {
     cancelPlacement();
-    if (state.playing) void stopDrawing();
+    if (state.playing || state.testingServo) void stopDrawing();
   });
   dom.stopBtn.addEventListener("click", stopDrawing);
 
   dom.servoTestBtn.addEventListener("click", () => {
-    const mapping = serial?.protocol === CALIBRATION_DRIVER.key && serial?.reportedPins
-      ? `主板当前回报：${formatPinMap(serial.reportedPins)}${serial.supportsSync ? "，SYNC 1" : "，没有 SYNC 1"}。`
-      : "";
+    updatePairInfo();
     dom.servoTestStatus.textContent = state.connected
-      ? mapping + "选择你实际接线的信号端，再把舵机抬离桌面或脱开连杆后开始测试。"
-      : "请先关闭 Arduino IDE 串口监视器并连接 USB 串口。";
-    const blocked = hardwareWriteBlockReason();
-    dom.shoulderPairStatus.textContent = blocked ||
-      "已确认识别到 D9/D13/D11 与 SYNC 1。请移开连杆附近障碍物，再点“双肩一起前后测试”。";
+      ? "单口测试只检测所选输出，不改变写字引脚。"
+      : "请先连接 USB 串口。";
+    dom.shoulderPairStatus.textContent = hardwareWriteBlockReason() ||
+      connectionMode() + "。先把笔尖抬离纸面，手离开连杆。";
     syncButtons();
     dom.servoTestDialog.showModal();
   });
+  dom.stopTestBtn.addEventListener("click", stopDrawing);
   dom.closeServoTestBtn.addEventListener("click", () => dom.servoTestDialog.close());
   dom.servoTestDialog.addEventListener("cancel", (event) => {
-    if (state.testingServo) event.preventDefault();
+    if (state.testingServo) { event.preventDefault(); void stopDrawing(); }
   });
   dom.servoTestDialog.addEventListener("click", (event) => {
     if (event.target === dom.servoTestDialog && !state.testingServo) dom.servoTestDialog.close();
@@ -2009,7 +2094,7 @@ function init() {
   syncCalibrationControls();
   refreshIcons();
 
-  loadSample("大", false);
+  loadSample("丨", false);
 
   // Test/debug surface; not required by the UI.
   window.DrawArmStudio = {

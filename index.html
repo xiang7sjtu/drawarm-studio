@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>笔画工坊 · DrawArm Studio</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="styles.css?v=pen13">
+  <link rel="stylesheet" href="styles.css?v=pen14">
 </head>
 <body>
   <div class="app-shell">
@@ -14,7 +14,7 @@
         <div class="brand-mark" aria-hidden="true">画</div>
         <div>
           <div class="brand-title">笔画工坊</div>
-          <div class="brand-subtitle">DrawArm Studio · 三舵机写字工作台</div>
+          <div class="brand-subtitle">DrawArm Studio · D9 / D12 / D11</div>
         </div>
       </div>
 
@@ -77,14 +77,17 @@
           </div>
           <div class="test-kit">
             <h3>小幅试笔</h3>
-            <p>选字后先调笔高，确认起点再写。“一”适合小幅试笔。</p>
-            <div class="samples">
+            <p>先试竖线，观察笔尖能否贴纸前后走。“一”只测试底座回转。</p>
+            <button class="btn btn-secondary btn-wide" id="sampleVerticalBtn" type="button">
+            <i data-lucide="move-vertical"></i><span>竖线往返 · 只动 D11 和 D12</span>
+          </button>
+          <div class="samples">
               <button class="btn btn-secondary" id="sampleLineBtn" type="button">一</button>
               <button class="btn btn-secondary" id="sampleTenBtn" type="button">十</button>
               <button class="btn btn-secondary" id="sampleBoxBtn" type="button">口</button>
               <button class="btn btn-secondary" id="sampleDaBtn" type="button">大</button>
             </div>
-            <p>试笔会切换到 50% 和低速，保留方向设置。十、大沿原线折返。</p>
+            <p>试笔使用 50% 和低速，保留方向设置。竖线、十、口、大写完回到原起点。</p>
           </div>
           <div class="tip-box">
             <i data-lucide="lightbulb"></i>
@@ -99,7 +102,7 @@
             <i data-lucide="scan-line"></i>
             <span>生成文字轨迹</span>
           </button>
-          <p class="helper-text compact">单独输入一、十、口、大时使用一笔路线。其他文字沿轮廓走线，分开的轮廓之间会留下连线。</p>
+          <p class="helper-text compact">单独输入一、丨、十、口、大时使用一笔路线。其他文字沿轮廓走线，分开的轮廓之间会留下连线。</p>
         </section>
 
         <section class="mode-panel" data-mode-panel="ai">
@@ -125,9 +128,9 @@
           <summary>双肩抬笔调试</summary>
           <p>先连接 USB，再让笔尖轻触废纸。仅在两只舵机驱动不同连杆时试调。不要用手硬掰通电的舵机。</p>
           <p>第一次只改一只肩一步。网页会按已识别固件使用 1° 或 5°步进。若压纸就立即急停，恢复后换方向。</p>
-          <label for="liftS">右肩 1 · D13 <output id="liftSOut">0°</output></label>
+          <label for="liftS">右肩 · D12 <output id="liftSOut">0°</output></label>
           <input id="liftS" type="range" min="-5" max="5" value="0" step="1">
-          <label for="liftE">左肩 2 · D11 <output id="liftEOut">0°</output></label>
+          <label for="liftE">左肩 · D11 <output id="liftEOut">0°</output></label>
           <input id="liftE" type="range" min="-5" max="5" value="0" step="1">
           <button class="btn btn-secondary btn-wide" id="testLiftBtn" type="button">试抬并放回</button>
           <label class="check-option"><input type="checkbox" id="useLift" disabled>已确认离纸，换笔画时自动抬笔</label>
@@ -219,7 +222,14 @@
             <h3>映射方式</h3>
             <span class="tiny-badge teal">近似极坐标</span>
           </div>
-          <p class="helper-text compact">横向由 D9 底座转动，纵向（纸面上下）由 D13 右肩与 D11 左肩反向协同，让笔架沿水平面向前后伸缩，而不是把手臂抬高或压低。底座回转配合前后伸缩会形成圆弧轨迹，先用圆弧写字，再按实测标定幅度与方向。</p>
+          <p class="helper-text compact">横画由 D9 转出圆弧。竖画固定 D9，右 D12 和左 D11 配合伸缩。两侧控制不同连杆，角度相同也可能改变笔高。</p>
+          <label class="field-label" for="sameDirection">双肩前后配合</label>
+          <select id="sameDirection" class="text-input single">
+            <option value="same">同增同减</option>
+            <option value="opposite">一增一减</option>
+          </select>
+          <p class="helper-text compact" id="pairInfo"></p>
+          <button class="text-button" type="button" id="clearPaperBtn" hidden>清除两点标定</button>
 
           <label class="slider-row" for="charSize">
             <span>整体字形大小（摆幅倍率）</span>
@@ -234,13 +244,13 @@
           <input type="range" id="baseSwing" min="5" max="90" step="1" value="30">
 
           <label class="slider-row" for="nearAngle">
-            <span>水平前后行程 · 起点参考角</span>
+            <span>前后幅度 · 起始参考角</span>
             <output id="nearAngleOut">75°</output>
           </label>
           <input type="range" id="nearAngle" min="0" max="180" step="1" value="75">
 
           <label class="slider-row" for="farAngle">
-            <span>水平前后行程 · 终点参考角</span>
+            <span>前后幅度 · 结束参考角</span>
             <output id="farAngleOut">105°</output>
           </label>
           <input type="range" id="farAngle" min="0" max="180" step="1" value="105">
@@ -298,20 +308,31 @@
       <span id="positionMode"></span>
     </div>
     <div class="modal-body">
-      <h3>1　慢慢靠近纸面</h3>
+      <h3>1　调整笔尖位置</h3>
       <p id="positionHelp"></p>
       <div class="position-controls">
         <select id="jogDirection" aria-label="肩部调节方向">
-          <option value="">选择试降方向</option>
-          <option value="s-">右肩 1 · D13 减小一步</option>
-          <option value="s+">右肩 1 · D13 增加一步</option>
-          <option value="e-">左肩 2 · D11 减小一步</option>
-          <option value="e+">左肩 2 · D11 增加一步</option>
+          <option value="">选择微调方向</option>
+          <option value="p+">双肩配合 · 右 D12 增</option>
+          <option value="p-">双肩配合 · 右 D12 减</option>
+          <option value="s-">右肩 · D12 减小一步</option>
+          <option value="s+">右肩 · D12 增加一步</option>
+          <option value="e-">左肩 · D11 减小一步</option>
+          <option value="e+">左肩 · D11 增加一步</option>
         </select>
-        <button type="button" class="btn btn-dark" id="jogBtn">试降一步</button>
+        <button type="button" class="btn btn-dark" id="jogBtn">移动一步</button>
         <button type="button" class="btn btn-secondary" id="undoJogBtn">撤回一步</button>
       </div>
       <div id="positionStatus" role="status"></div>
+      <details id="paperGuide" class="paper-guide">
+        <summary>竖线斜着抬起或下压？标定两个贴纸位置</summary>
+        <p>先选 50% 竖线试笔。笔尖轻触废纸时记 A，再用上方按钮微调到另一处同样轻触的位置，记 B。两侧角度都需有变化。若顶紧请立即停止。</p>
+        <div class="paper-actions">
+          <button class="btn btn-secondary" type="button" id="markPaperA">记下贴纸点 A</button>
+          <button class="btn btn-secondary" type="button" id="markPaperB">记下贴纸点 B</button>
+        </div>
+        <p id="paperStatus" role="status"></p>
+      </details>
       <h3>2　笔尖轻触纸面后再确认</h3>
       <p id="positionRange"></p>
       <p id="positionWarning" class="warning-banner" hidden></p>
@@ -340,27 +361,42 @@
   <dialog class="modal" id="servoTestDialog" aria-labelledby="servoTestTitle">
     <div class="modal-head">
       <div>
-        <div class="eyebrow">逐口排查</div>
+        <div class="eyebrow">D9 底座 · D12 右 · D11 左</div>
         <h2 id="servoTestTitle">舵机端口测试</h2>
       </div>
+      <button class="btn btn-danger" id="stopTestBtn" type="button" hidden>停止测试 · Esc</button>
       <button class="icon-button" id="closeServoTestBtn" type="button" aria-label="关闭">
         <i data-lucide="x"></i>
       </button>
     </div>
     <div class="modal-body">
-      <p>网页只让你在下面选中的那个主板信号端输出测试波形。请先把要测的舵机抬离桌面或脱开连杆，再把它唯一的信号线接到所选端口。</p>
+      <section class="pair-test-panel" aria-labelledby="pairTestTitle">
+        <h3 id="pairTestTitle">双肩联动 · D11 左 + D12 右</h3>
+        <p id="pairModeHint"></p>
+        <label for="pairDirection" class="field-label">角度配合方式 · 同时用于写字</label>
+        <select id="pairDirection" class="text-input single">
+          <option value="same">同增同减</option>
+          <option value="opposite">一增一减</option>
+        </select>
+        <p>先让笔尖离纸，移开手。观察笔架是否前后伸缩，若明显升降就停止。切换方式会清除两点标定。</p>
+        <button class="btn btn-primary btn-wide" id="runShoulderPairBtn" type="button" disabled>
+          <i data-lucide="move-vertical"></i><span>双肩一起前后测试</span>
+        </button>
+        <div class="servo-test-status" id="shoulderPairStatus" role="status">请先连接 USB 串口。</div>
+      </section>
+      <h3>单口测试</h3>
       <div class="warning-banner">
         <i data-lucide="triangle-alert"></i>
-        <span>测试会让所选口缓动 <strong>90° → 102° → 78° → 90°</strong>，约 2.3 秒后回中。手离开舵机和连杆；听到嗡鸣、顶紧或发现卡住，立即点“停止测试”。</span>
+        <span>单口测试会先回中，再走 <strong>90° → 102° → 78° → 90°</strong>，结束后写字轴恢复测试前的角度。先移开手和障碍物，若卡住请立即停止。</span>
       </div>
       <div class="servo-test-controls">
         <label class="field-label" for="testPin">选择舵机信号线实际插着的主板端口</label>
         <select class="text-input single" id="testPin">
           <option value="9">D9 · 主板数字口 9</option>
           <option value="10">D10 · 主板数字口 10</option>
-          <option value="11">D11 · 主板数字口 11</option>
-          <option value="12">D12 · 主板数字口 12</option>
-          <option value="13" selected>D13 · 主板数字口 13</option>
+          <option value="11">D11 · 左肩</option>
+          <option value="12" selected>D12 · 右肩</option>
+          <option value="13">D13 · 主板数字口 13</option>
         </select>
         <button class="btn btn-primary btn-wide" id="runServoTestBtn" type="button" disabled>
           <i data-lucide="play"></i>
@@ -368,23 +404,7 @@
         </button>
       </div>
       <div class="servo-test-status" id="servoTestStatus" role="status">请先连接 USB 串口。</div>
-      <section class="pair-test-panel" aria-labelledby="pairTestTitle">
-        <div>
-          <div class="eyebrow">完整写字必测</div>
-          <h3 id="pairTestTitle">D13 右肩 + D11 左肩同步前后测试</h3>
-        </div>
-        <p>底座 D9 保持不动。新版固件会用<strong>同一条同步指令</strong>让 D13 加约 6°、D11 减约 6°，停住约 0.6 秒后再同时回原位。两只蓝色舵机应当同时启动、同时结束；如果只有一边动，或整条手臂上下抬而不是让笔架前后移动，请立即点“停止双肩测试”。</p>
-        <button class="btn btn-primary btn-wide" id="runShoulderPairBtn" type="button" disabled>
-          <i data-lucide="move-horizontal"></i>
-          <span>双肩一起前后测试</span>
-        </button>
-        <div class="servo-test-status" id="shoulderPairStatus" role="status">请先连接并确认识别到 D9/D13/D11 与 SYNC 1。</div>
-      </section>
-      <ol class="steps">
-        <li>要判断舵机或主板端口：保持同一只舵机和供电不变，只把信号线换到下一个 D 口，再点一次测试。</li>
-        <li>动了：记录这个口；完全不动：记录该口并换口重测。比较 D9、D10、D11、D12、D13 的结果即可定位。</li>
-        <li>本功能需要搭配新版三舵机标定固件或 ArmStream 固件；旧固件会提示测试失败。</li>
-      </ol>
+      <p class="helper-text">这里只测试所选信号口。切换测试端口不影响写字，写字固定使用 D9、D12 和 D11。</p>
     </div>
   </dialog>
 
@@ -400,16 +420,16 @@
     </div>
     <div class="modal-body">
       <ol class="steps">
-        <li><strong>要让 D13 与 D11 真正同时运动，必须让主板回报 <code>PINS 9 13 11</code>、<code>J2 ... D13</code>、<code>J3 ... D11</code> 和 <code>SYNC 1</code>。</strong>网页会读取这些真实状态。若主板还回报 <code>J2 ... D12</code>，网页会提示“右肩 D13 未接管”；此时仍可点“实机落笔”试写，但只有上传新版固件后才能保证两个肩同时动。</li>
-        <li><strong>上传这一版三舵机固件：</strong><a href="ThreeServoArm/ThreeServoArm.ino" download="ThreeServoArm.ino">下载 ThreeServoArm.ino</a>，用 Arduino IDE 打开并按 Uno 上传。上传完先拔插一次 USB 数据线，再回到网页点“连接 USB 串口”。固件状态里看到 <code>PINS 9 13 11</code> 与 <code>SYNC 1</code> 才算右肩 D13 真正接管。</li>
-        <li><strong>为什么以前只有左边 D11 动：</strong>旧固件把 J2 输出写在 D12，而你的右肩线插在 D13；单口测试会临时把测试波形送到 D13，所以测试能动，完整写字却仍走 D12。现在必须把使用 D13/D11 的新固件上传到主板，网页端的安全拦截已经同步修好。</li>
-        <li><strong>双肩控制：</strong>D9 负责左右回转；D13 与 D11 镜像安装，纸面水平前后由两肩<strong>等量反向</strong>驱动。网页把 D9、D13、D11 的目标放进同一条 <code>M 底座 右肩 左肩 毫秒</code>，主板每轮同时写三轴。</li>
-        <li><strong>ArmStream 3：</strong>源码固定使用 D9/D13/D11，也支持 <code>M 底座 肩1 肩2 毫秒</code>；可在<a href="ArmStream/ArmStream.ino" download="ArmStream.ino">这里下载 ArmStream 3</a>。当前优先上传上面的 ThreeServoArm 固件，因为它会在状态里逐项报告引脚供网页核验。</li>
+        <li>底座接 D9，右肩接 D12，左肩接 D11。连接后看顶部状态，网页会检查固件回报的引脚。单口测试与完整写字使用不同的指令。</li>
+        <li><strong>5° 分组</strong>　旧版 9600 固件可直接试写。程序把两肩的一步放在同一组，主板依次执行，等两侧都回报再继续。</li>
+        <li><strong>1° 同步</strong>　支持 M 的固件会按同一时间进度更新三轴。<a href="ThreeServoArm/ThreeServoArm.ino?v=pen14" download="ThreeServoArm.ino">下载 Uno 同步固件</a> 或 <a href="ArmStream/ArmStream.ino?v=pen14" download="ArmStream.ino">下载 ArmStream 3</a>。网页更新不会改写主板。</li>
+        <li>先离纸测试双肩。若明显抬升或下压，停下后切换同增同减或一增一减。选择“竖线往返”，在“实机落笔”里可用两个贴纸点修正两侧的角度比例。</li>
+        <li>实际笔高需要目测。程序显示的是控制器的指令角度。急停会停止后续指令，无法切断舵机电源。</li>
       </ol>
       <div class="protocol-box">
-        <div><span>Arduino IDE 固件</span><strong>9600 baud · PINS 9 13 11 · SYNC 1</strong></div>
-        <div><span>它的软限位</span><code>底座 25–155° / 肩 60–120° / 55–125°</code></div>
-        <div><span>双肩水平动作</span><strong>D13 +Δ / D11 −Δ · 同一条 M 指令</strong></div>
+        <div><span>同步固件</span><strong>9600 baud · PINS 9 12 11 · SYNC 1</strong></div>
+        <div><span>软限位</span><code>底座 25–155° / 右 60–120° / 左 55–125°</code></div>
+        <div><span>一段运动</span><strong>M 底座 右肩 左肩 毫秒</strong></div>
       </div>
       <p class="helper-text">连接前先关闭 Arduino IDE 的串口监视器，或点它的“断开连接”。如果浏览器没有“串口”权限或找不到设备，请确认使用的是 Chrome/Edge 桌面版，并通过 HTTPS 或 localhost 打开网页。</p>
     </div>
@@ -417,7 +437,7 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="app.js?v=pen13"></script>
+  <script src="app.js?v=pen14"></script>
   <script async src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" onload="refreshIcons()"></script>
 </body>
 </html>

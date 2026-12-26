@@ -426,6 +426,15 @@ svg {
 .test-kit p { font-size: 14px; line-height: 1.6; color: var(--muted); margin: 8px 0; }
 .samples { display: grid; gap: 6px; grid-template-columns: repeat(4, 1fr); }
 .samples .btn { font-size: 21px; padding: 8px 4px; color: var(--teal); }
+#sampleVerticalBtn { width: 100%; margin-bottom: 8px; background: var(--teal-soft); color: var(--teal); }
+#servoTestDialog .modal-head { position: sticky; top: 0; z-index: 1; background: white; align-items: center; }
+#stopTestBtn { background: var(--danger); color: white; }
+#sameDirection, #pairDirection { max-width: 100%; }
+.paper-guide { border: 1px solid var(--line); padding: 10px; border-radius: 6px; font-size: 13px; }
+.paper-guide summary { cursor: pointer; font-weight: 700; color: var(--teal); }
+.paper-guide[open] summary { margin-bottom: 8px; }
+.paper-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.paper-actions button { flex: 1; }
 .tip-box,
 .warning-banner {
   display: flex;
@@ -773,6 +782,7 @@ input[type="range"] {
   font-weight: 700;
   text-align: right;
 }
+.plan-row > span { flex-shrink: 0; }
 
 .warning-banner {
   margin-top: 9px;

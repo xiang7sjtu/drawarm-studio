@@ -1,10 +1,10 @@
 /*
   SG90 三舵机连杆机械臂：接线测试与逐关节标定程序
-  开发板：Arduino Uno R3（Nano / Mega 的 D9、D13、D11 也可直接使用）
+  开发板：Arduino Uno R3（Nano / Mega 的 D9、D12、D11 也可直接使用）
 
-  逻辑分配（可在下面三行改引脚）：
+  固定写字引脚，M 指令中角度的顺序与下列顺序一致：
     D9  -> 底座回转舵机 J1
-    D13 -> 右肩主抬升舵机 J2（原 D10 信号迁移；带动主抬升摇杆的那一只）
+    D12 -> 右肩主抬升舵机 J2（带动主抬升摇杆的那一只）
     D11 -> 左肩肘连杆舵机 J3（带动副摇杆/肘部推拉杆的那一只）
 
   供电：
@@ -21,17 +21,17 @@
     - / +      当前关节减 / 加 5 度
     h          三关节缓慢回到各自的 HOME 姿态
     d          运行小幅演示（先完成标定再试）
-    p          打印当前角度、软限位和操作提示
-    M b s e ms 三轴同步插值到目标角度，两个肩关节同时启动、同时到达
+    p          打印最近输出的指令角度（无位置反馈）、软限位和引脚
+    M b s e ms 三轴同步插值到底座、右肩、左肩的目标角度，末尾换行
     T9..T13    仅驱动所选主板信号端：90 -> +12 -> -12 -> 90 度
-    X          中止正在运行的端口测试
+    S / X      中止当前动作或端口测试
 */
 
 #include <Servo.h>
 
 // ------------------------------ 引脚与软限位 ------------------------------
 const uint8_t PIN_BASE = 9;
-const uint8_t PIN_SHOULDER = 13;
+const uint8_t PIN_SHOULDER = 12;
 const uint8_t PIN_ELBOW = 11;
 
 // 这些值不是从视频中测得的机械极限，只是避免一上来撞 0/180 的保守初值。
@@ -71,7 +71,8 @@ int currentElbow = ELBOW_HOME;
 uint8_t selectedJoint = 1;
 bool pinTestActive = false;
 uint8_t pinTestPin = 0;
-int pinTestRestore = -1;               // 0=底座，1=肩，2=肘；-1=无需恢复
+Servo *testOutput = nullptr;
+int pinTestRestore = 0;
 unsigned long pinTestStarted = 0;
 bool readingTestCommand = false;
 char testPinDigits[3];
@@ -80,7 +81,9 @@ bool readingMotionCommand = false;
 char motionLine[32];
 uint8_t motionUsed = 0;
 bool invalidMotionLine = false;
-bool syncMoveActive = false;
+enum MotionMode { IDLE_MOTION, COMMAND_MOTION, HOME_MOTION, DEMO_MOTION };
+MotionMode motionMode = IDLE_MOTION;
+uint8_t demoStep = 0;
 int syncOrigin[3];
 int syncTarget[3];
 unsigned long syncStarted = 0;
@@ -120,34 +123,35 @@ void attachServosAtHome() {
   elbowServo.write(currentElbow);
 }
 
-// 端口检查只临时接管所选输出，其他没有复用的关节保持原位和力矩。
+// 写字轴直接复用原来的舵机通道；只有额外的测试端口需要临时挂载。
 void beginPinTest(uint8_t pin) {
   if (pin < 9 || pin > 13) {
     Serial.println(F("ERR"));
     return;
   }
-  if (pinTestActive || syncMoveActive) {
+  if (pinTestActive || motionMode != IDLE_MOTION) {
     Serial.println(F("BUSY"));
     return;
   }
 
   pinTestPin = pin;
-  pinTestRestore = -1;
   if (pin == PIN_BASE) {
-    baseServo.detach();
-    pinTestRestore = 0;
+    testOutput = &baseServo;
+    pinTestRestore = currentBase;
   } else if (pin == PIN_SHOULDER) {
-    shoulderServo.detach();
-    pinTestRestore = 1;
+    testOutput = &shoulderServo;
+    pinTestRestore = currentShoulder;
   } else if (pin == PIN_ELBOW) {
-    elbowServo.detach();
-    pinTestRestore = 2;
+    testOutput = &elbowServo;
+    pinTestRestore = currentElbow;
+  } else {
+    testOutput = &testServo;
+    testServo.attach(pin);
   }
 
   pinTestActive = true;
   pinTestStarted = millis();
-  testServo.attach(pin);
-  testServo.write(TEST_CENTER);
+  testOutput->write(TEST_CENTER);
   Serial.print(F("TEST START D"));
   Serial.println(pin);
 }
@@ -171,22 +175,15 @@ int pinTestAngle(unsigned long elapsed) {
 
 void finishPinTest(bool aborted) {
   if (!pinTestActive) return;
-  testServo.detach();
-
-  // 恢复测试前被临时摘下的那一路，保持原记录角度，不额外回中。
-  if (pinTestRestore == 0) {
-    baseServo.attach(PIN_BASE);
-    baseServo.write(currentBase);
-  } else if (pinTestRestore == 1) {
-    shoulderServo.attach(PIN_SHOULDER);
-    shoulderServo.write(currentShoulder);
-  } else if (pinTestRestore == 2) {
-    elbowServo.attach(PIN_ELBOW);
-    elbowServo.write(currentElbow);
+  if (testOutput == &testServo) {
+    testServo.detach();
+    digitalWrite(pinTestPin, LOW);
+  } else {
+    testOutput->write(pinTestRestore);
   }
 
   pinTestActive = false;
-  pinTestRestore = -1;
+  testOutput = nullptr;
   Serial.print(aborted ? F("TEST STOP D") : F("TEST DONE D"));
   Serial.println(pinTestPin);
   pinTestPin = 0;
@@ -199,84 +196,53 @@ void servicePinTest() {
     finishPinTest(false);
     return;
   }
-  testServo.write(pinTestAngle(elapsed));
+  testOutput->write(pinTestAngle(elapsed));
 }
 
-// 三个目标同时按同一时间进度线性移动，避免逐个到位时连杆互相拉扯。
-void moveAll(int targetBase, int targetShoulder, int targetElbow,
-             unsigned long durationMs) {
-  targetBase = clampInt(targetBase, BASE_MIN, BASE_MAX);
-  targetShoulder = clampInt(targetShoulder, SHOULDER_MIN, SHOULDER_MAX);
-  targetElbow = clampInt(targetElbow, ELBOW_MIN, ELBOW_MAX);
-
-  const int startBase = currentBase;
-  const int startShoulder = currentShoulder;
-  const int startElbow = currentElbow;
-
-  if (durationMs == 0) {
-    baseServo.write(targetBase);
-    shoulderServo.write(targetShoulder);
-    elbowServo.write(targetElbow);
-  } else {
-    const unsigned long startMs = millis();
-    unsigned long elapsed = 0;
-
-    while (elapsed < durationMs) {
-      elapsed = millis() - startMs;
-      const unsigned long t = (elapsed > durationMs) ? durationMs : elapsed;
-
-      const int b = startBase +
-                    (long)(targetBase - startBase) * (long)t / (long)durationMs;
-      const int s = startShoulder +
-                    (long)(targetShoulder - startShoulder) * (long)t /
-                        (long)durationMs;
-      const int e = startElbow +
-                    (long)(targetElbow - startElbow) * (long)t /
-                        (long)durationMs;
-
-      baseServo.write(b);
-      shoulderServo.write(s);
-      elbowServo.write(e);
-      delay(15);
-    }
-  }
-
-  // 保证最终脉宽精确落在目标值，而不是停在最后一次采样的插值点。
-  baseServo.write(targetBase);
-  shoulderServo.write(targetShoulder);
-  elbowServo.write(targetElbow);
-
-  currentBase = targetBase;
-  currentShoulder = targetShoulder;
-  currentElbow = targetElbow;
-}
-
-// 非阻塞三轴同步插值：同一轮 update 同时写底座、右肩 D13 和左肩 D11。
+// 非阻塞三轴同步插值：同一轮 update 按同一进度写底座、右肩 D12 和左肩 D11。
 void startSyncMove(int targetBase, int targetShoulder, int targetElbow,
                    unsigned long durationMs) {
   syncOrigin[0] = currentBase;
   syncOrigin[1] = currentShoulder;
   syncOrigin[2] = currentElbow;
-  syncTarget[0] = targetBase;
-  syncTarget[1] = targetShoulder;
-  syncTarget[2] = targetElbow;
+  syncTarget[0] = clampInt(targetBase, BASE_MIN, BASE_MAX);
+  syncTarget[1] = clampInt(targetShoulder, SHOULDER_MIN, SHOULDER_MAX);
+  syncTarget[2] = clampInt(targetElbow, ELBOW_MIN, ELBOW_MAX);
   syncDuration = durationMs;
   syncStarted = syncLastWrite = millis();
-  syncMoveActive = true;
+  motionMode = COMMAND_MOTION;
 }
 
+// 回中、演示也使用同一套非阻塞插值，任何阶段都能接收 S / X。
+void startDemoStep() {
+  const int b = homeBase(), s = homeShoulder(), e = homeElbow();
+  switch (demoStep) {
+    case 0: startSyncMove(b + DEMO_BASE_SWING, s, e, 1200); break;
+    case 1: startSyncMove(b - DEMO_BASE_SWING, s, e, 1800); break;
+    case 2: startSyncMove(b, s, e, 1200); break;
+    case 3: startSyncMove(b, s + DEMO_ARM_SWING, e - DEMO_ARM_SWING, 1000); break;
+    case 4: startSyncMove(b, s - DEMO_ARM_SWING, e + DEMO_ARM_SWING, 1400); break;
+    case 5: startSyncMove(b, s, e, 1000); break;
+  }
+  motionMode = DEMO_MOTION;
+}
+
+void printStatus();
+
 void updateSyncMove() {
-  if (!syncMoveActive) return;
+  if (motionMode == IDLE_MOTION) return;
   const unsigned long now = millis();
   const unsigned long elapsed = now - syncStarted;
   if (elapsed < syncDuration && now - syncLastWrite < 15) return;
   syncLastWrite = now;
-  const unsigned long t = elapsed >= syncDuration ? syncDuration : elapsed;
-  const int angles[3] = {
-    syncOrigin[0] + (long)(syncTarget[0] - syncOrigin[0]) * (long)t / (long)syncDuration,
-    syncOrigin[1] + (long)(syncTarget[1] - syncOrigin[1]) * (long)t / (long)syncDuration,
-    syncOrigin[2] + (long)(syncTarget[2] - syncOrigin[2]) * (long)t / (long)syncDuration
-  };
+  const long t = elapsed >= syncDuration ? syncDuration : elapsed;
+  const long half = (long)syncDuration / 2;
+  int angles[3];
+  for (uint8_t i = 0; i < 3; ++i) {
+    // 正负位移对称取整，1° 的短笔段在中点就会更新，不必等到段尾。
+    const long delta = (syncTarget[i] - syncOrigin[i]) * t;
+    angles[i] = syncOrigin[i] + (delta + (delta < 0 ? -half : half)) / (long)syncDuration;
+  }
   currentBase = angles[0];
   currentShoulder = angles[1];
   currentElbow = angles[2];
@@ -284,14 +250,22 @@ void updateSyncMove() {
   shoulderServo.write(currentShoulder);
   elbowServo.write(currentElbow);
   if (elapsed >= syncDuration) {
-    syncMoveActive = false;
-    Serial.println(F("OK"));
+    if (motionMode == DEMO_MOTION && ++demoStep < 6) {
+      startDemoStep();
+      return;
+    }
+    if (motionMode == COMMAND_MOTION) {
+      Serial.println(F("OK"));
+    } else {
+      Serial.println(motionMode == HOME_MOTION ? F("HOME: 到位。") : F("DEMO: 结束，已回到 HOME。"));
+      printStatus();
+    }
+    motionMode = IDLE_MOTION;
   }
 }
 
 void stopSyncMove() {
-  if (!syncMoveActive) return;
-  syncMoveActive = false;
+  motionMode = IDLE_MOTION;
   Serial.println(F("STOP"));
 }
 
@@ -300,7 +274,7 @@ void handleMotionLine() {
     Serial.println(F("ERR"));
     return;
   }
-  if (pinTestActive || syncMoveActive) {
+  if (pinTestActive || motionMode != IDLE_MOTION) {
     Serial.println(F("BUSY"));
     return;
   }
@@ -325,14 +299,16 @@ void handleMotionLine() {
 
 void goHome() {
   Serial.println(F("HOME: 三关节缓慢回到各自的 HOME 姿态..."));
-  moveAll(homeBase(), homeShoulder(), homeElbow(), HOME_MOVE_MS);
-  Serial.println(F("HOME: 到位。"));
+  startSyncMove(homeBase(), homeShoulder(), homeElbow(), HOME_MOVE_MS);
+  motionMode = HOME_MOTION;
 }
 
 void printStatus() {
   Serial.println();
   Serial.println(F("---------------- 当前状态 ----------------"));
-  Serial.print(F("J1 底座回转  D9 : "));
+  Serial.print(F("J1 底座回转  D"));
+  Serial.print(PIN_BASE);
+  Serial.print(F(": "));
   Serial.print(currentBase);
   Serial.print(F(" deg   安全范围 "));
   Serial.print(BASE_MIN);
@@ -341,7 +317,9 @@ void printStatus() {
   Serial.print(F("   HOME "));
   Serial.println(homeBase());
 
-  Serial.print(F("J2 右肩部主抬 D13: "));
+  Serial.print(F("J2 右肩部主抬 D"));
+  Serial.print(PIN_SHOULDER);
+  Serial.print(F(": "));
   Serial.print(currentShoulder);
   Serial.print(F(" deg   安全范围 "));
   Serial.print(SHOULDER_MIN);
@@ -350,7 +328,9 @@ void printStatus() {
   Serial.print(F("   HOME "));
   Serial.println(homeShoulder());
 
-  Serial.print(F("J3 左肩部连杆 D11: "));
+  Serial.print(F("J3 左肩部连杆 D"));
+  Serial.print(PIN_ELBOW);
+  Serial.print(F(": "));
   Serial.print(currentElbow);
   Serial.print(F(" deg   安全范围 "));
   Serial.print(ELBOW_MIN);
@@ -360,7 +340,7 @@ void printStatus() {
   Serial.println(homeElbow());
 
   Serial.println(F("SYNC 1"));
-  // 网页连接时硬校验这一行；旧版 D12 映射不会再被误认成 D13 已就绪。
+  // 网页连接时核对引脚；与各轴实际 attach 使用相同常量。
   Serial.print(F("PINS "));
   Serial.print(PIN_BASE);
   Serial.print(' ');
@@ -380,7 +360,7 @@ void printHelp() {
   Serial.println(F("- / + = 当前关节减/加 5 度"));
   Serial.println(F("h=缓慢回 HOME   d=小幅演示   p=查看角度与限位"));
   Serial.println(F("M b s e ms=三轴同步动作（双肩同时启动、同时到达）"));
-  Serial.println(F("T9..T13=测试对应主板信号端   X=中止端口测试"));
+  Serial.println(F("T9..T13=测试对应主板信号端   S / X=停止"));
   Serial.println(F("注意：第一次先脱开连杆，确认舵机中位后再装回。"));
 }
 
@@ -441,27 +421,8 @@ void nudgeSelected(int direction) {
 void runDemo() {
   Serial.println(F("DEMO: 开始小幅演示；如听到持续嗡鸣或看到连杆顶紧，立即断电！"));
 
-  const int b0 = homeBase();
-  const int s0 = homeShoulder();
-  const int e0 = homeElbow();
-
-  // 先只摆底座，确认回转空间和舵机线不会被拉紧。
-  moveAll(b0 + DEMO_BASE_SWING, s0, e0, 1200);
-  moveAll(b0 - DEMO_BASE_SWING, s0, e0, 1800);
-  moveAll(b0, s0, e0, 1200);
-
-  // 肩、肘做很小的配对变化。不同装配方向可能相反；卡滞就减小摆幅或停用演示。
-  moveAll(b0,
-          s0 + DEMO_ARM_SWING,
-          e0 - DEMO_ARM_SWING,
-          1000);
-  moveAll(b0,
-          s0 - DEMO_ARM_SWING,
-          e0 + DEMO_ARM_SWING,
-          1400);
-  moveAll(b0, s0, e0, 1000);
-
-  Serial.println(F("DEMO: 结束，已回到 HOME。"));
+  demoStep = 0;
+  startDemoStep();
 }
 
 void setup() {
@@ -475,6 +436,15 @@ void setup() {
 void loop() {
   while (Serial.available() > 0) {
     const char command = (char)Serial.read();
+
+    // 急停优先于命令解析，防止截断的 M / T 帧吞掉停止命令。
+    if (command == 's' || command == 'S' || command == 'x' || command == 'X') {
+      readingMotionCommand = readingTestCommand = invalidMotionLine = false;
+      motionUsed = testPinDigitCount = 0;
+      if (pinTestActive) finishPinTest(true);
+      else stopSyncMove();
+      continue;
+    }
 
     // T 后接 9..13；收到回车、换行或空格后启动，允许 T12 / T 12 两种写法。
     if (readingTestCommand) {
@@ -499,7 +469,7 @@ void loop() {
       continue;
     }
 
-    if (command == 't' || command == 'T') {
+    if (!readingMotionCommand && (command == 't' || command == 'T')) {
       readingTestCommand = true;
       testPinDigitCount = 0;
       continue;
@@ -531,12 +501,7 @@ void loop() {
 
     if (command == '\r' || command == '\n' || command == ' ') {
       continue;
-    } else if (command == 's' || command == 'S' || command == 'x' || command == 'X') {
-      // 即使当前没有长动作，也明确回 STOP，网页在双肩测试的停顿阶段急停时不会收到帮助文本。
-      if (syncMoveActive) stopSyncMove();
-      else if (pinTestActive) finishPinTest(true);
-      else Serial.println(F("STOP"));
-    } else if (syncMoveActive || pinTestActive) {
+    } else if (motionMode != IDLE_MOTION || pinTestActive) {
       Serial.println(F("BUSY"));
     } else if (command == '1' || command == '2' || command == '3') {
       selectedJoint = (uint8_t)(command - '0');
@@ -548,10 +513,8 @@ void loop() {
       nudgeSelected(-1);
     } else if (command == 'h' || command == 'H') {
       goHome();
-      printStatus();
     } else if (command == 'd' || command == 'D') {
       runDemo();
-      printStatus();
     } else if (command == 'p' || command == 'P' || command == '?') {
       printStatus();
     } else {

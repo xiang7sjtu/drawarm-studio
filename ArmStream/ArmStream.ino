@@ -1,5 +1,6 @@
 // ArmStream 3 · Arduino Uno / 三舵机写字
-// D9 底座 / 右侧 J2=D13、左侧 J3=D11 双肩。M 指令会让三轴同步插值。
+// D9 底座 / 右侧 J2=D12、左侧 J3=D11 双肩。M 指令会让三轴同步插值。
+// I 返回 PINS 底座 右肩 左肩；引脚来自实际 attach 使用的数组。
 // 115200 baud，整数角度，每行一条指令。Q 返回最近指令角度，无位置传感器。
 // T 9..T 13 可单独测试所选主板信号端，S 中止。
 #include <Servo.h>
@@ -8,7 +9,7 @@
 
 Servo motors[3];
 Servo testMotor;
-const byte pins[] = {9, 13, 11};
+const byte pins[] = {9, 12, 11};
 int pose[] = {90, 90, 90};
 int origin[3], target[3];
 unsigned long started, duration, lastStep;
@@ -18,7 +19,8 @@ byte used = 0;
 bool invalidLine = false;
 bool pinTestActive = false;
 byte pinTestPin = 0;
-int pinTestRestore = -1;
+Servo *testOutput = nullptr;
+int pinTestRestore = 0;
 unsigned long pinTestStarted = 0;
 const int TEST_CENTER = 90;
 const int TEST_SWING = 12;
@@ -48,31 +50,33 @@ void beginPinTest(byte pin) {
   if (pin < 9 || pin > 13) { Serial.println(F("ERR")); return; }
   if (pinTestActive || moving) { Serial.println(F("BUSY")); return; }
   pinTestPin = pin;
-  pinTestRestore = -1;
+  // 写字轴复用原通道，避免诊断期间 detach / attach 导致信号中断。
+  testOutput = &testMotor;
   for (byte i = 0; i < 3; i++) {
     if (pins[i] == pin) {
-      motors[i].detach();
-      pinTestRestore = i;
+      testOutput = &motors[i];
+      pinTestRestore = pose[i];
       break;
     }
   }
+  if (testOutput == &testMotor) testMotor.attach(pin);
   pinTestActive = true;
   pinTestStarted = millis();
-  testMotor.attach(pin);
-  testMotor.write(TEST_CENTER);
+  testOutput->write(TEST_CENTER);
   Serial.print(F("TEST START D"));
   Serial.println(pin);
 }
 
 void finishPinTest(bool aborted) {
   if (!pinTestActive) return;
-  testMotor.detach();
-  if (pinTestRestore >= 0) {
-    motors[pinTestRestore].attach(pins[pinTestRestore]);
-    motors[pinTestRestore].write(pose[pinTestRestore]);
+  if (testOutput == &testMotor) {
+    testMotor.detach();
+    digitalWrite(pinTestPin, LOW);
+  } else {
+    testOutput->write(pinTestRestore);
   }
   pinTestActive = false;
-  pinTestRestore = -1;
+  testOutput = nullptr;
   Serial.print(aborted ? F("TEST STOP D") : F("TEST DONE D"));
   Serial.println(pinTestPin);
   pinTestPin = 0;
@@ -85,7 +89,7 @@ void updatePinTest() {
     finishPinTest(false);
     return;
   }
-  testMotor.write(pinTestAngle(elapsed));
+  testOutput->write(pinTestAngle(elapsed));
 }
 
 void updateMotion() {
@@ -95,10 +99,13 @@ void updateMotion() {
   if (elapsed < duration && now - lastStep < 10) return;
   lastStep = now;
   const long t = elapsed >= duration ? duration : elapsed;
+  const long half = (long)duration / 2;
   for (byte i = 0; i < 3; i++) {
-    pose[i] = origin[i] + (target[i] - origin[i]) * t / (long)duration;
-    motors[i].write(pose[i]);
+    // 双肩正负位移对称取整，1° 的短笔段在中点就会更新。
+    const long delta = (target[i] - origin[i]) * t;
+    pose[i] = origin[i] + (delta + (delta < 0 ? -half : half)) / (long)duration;
   }
+  for (byte i = 0; i < 3; i++) motors[i].write(pose[i]);
   if (elapsed >= duration) {
     moving = false;
     Serial.println(F("OK"));
@@ -114,6 +121,12 @@ void handleCommand() {
   }
   if (pinTestActive) { Serial.println(F("BUSY")); return; }
   if (!strcmp(buffer, "P")) { Serial.println(F("PONG 3")); return; }
+  if (!strcmp(buffer, "I")) {
+    Serial.print(F("PINS"));
+    for (byte i = 0; i < 3; i++) { Serial.print(' '); Serial.print(pins[i]); }
+    Serial.println();
+    return;
+  }
   if (!strcmp(buffer, "L")) { Serial.println(F("LIMITS 0 180 0 180 0 180")); return; }
   if (!strcmp(buffer, "Q")) {
     Serial.print(F("POSE"));
@@ -169,6 +182,11 @@ void setup() {
 void loop() {
   while (Serial.available()) {
     const char c = Serial.read();
+    // 即使上一个 M 数据帧被截断，后续 S 换行仍独立作为急停处理。
+    if (c == 'S' || c == 's') {
+      used = 0;
+      invalidLine = false;
+    }
     if (c == '\n') {
       buffer[used] = 0;
       if (invalidLine) Serial.println(F("ERR"));
